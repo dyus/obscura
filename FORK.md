@@ -50,7 +50,7 @@ One commit per change, in this order:
 |---|---|---|
 | 1 | `docs: FORK.md, the fork's own document` | this file |
 | 2 | `net: wire profile, one table of request signatures per request class` | `crates/obscura-net/src/wire_profile.rs`, its test |
-| 3 | `net: script fetch and XHR leave with the Chromium signature` | `wreq_client.rs`, `obscura-js/src/ops.rs`, `client.rs` |
+| 3 | `net: script fetch and XHR leave with the Chromium signature` | `crates/obscura-net/src/wire_writer.rs`, `wreq_client.rs`, `client.rs`, `crates/obscura-net/Cargo.toml` (a direct `wreq-proto` dependency, `Cargo.lock` gains that one edge), `crates/obscura-js/js/bootstrap.js`, `crates/obscura-js/src/ops.rs` |
 | 4 | `net: navigation and subresources leave in Chromium's order` | `wreq_client.rs`, `client.rs` |
 | 5 | `net: preflight goes through the stealth client` | `ops.rs`, `wreq_client.rs`, `client.rs` |
 | 6 | `cdp: Recu.fetchToDisk writes a response body to a file` | `obscura-cdp/src/domains/recu.rs`, `obscura-net/src/disk_sink.rs` |
@@ -72,6 +72,8 @@ in `crates/obscura-net/src/wreq_client.rs`; the header helpers in
 Upstream's rules (`AGENTS.md`, `CONTRIBUTING.md`) apply unchanged: tests run
 with `cargo nextest` only, no bulk `cargo fmt`, commits in the
 `type(scope): summary` style without em dashes, the robustness guards stay.
+Files this series adds are `rustfmt --edition 2021` clean on their own; the
+tree around them is not, which is why nothing formats more than the new files.
 
 - **Every commit:** the tests of the crates it touches pass, and the tests of
   this series pass: `cargo nextest run --release -p obscura-net --features

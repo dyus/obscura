@@ -9214,8 +9214,19 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   };
   let raw;
   try {
+    // The realm's own document URL and frame id ride with the destination: a
+    // frame's fetch is signed with the frame document (referer, sec-fetch-site)
+    // and the storage-access decision runs against the top-level document,
+    // which the op derives from the frame id. The pageOrigin above is already
+    // realm-aware; these two carry the full facts.
+    const destinationOptions = {
+      destination: resourceType,
+      document_url: _domParse("document_url") || "",
+      frame_id: _realmFrameId,
+    };
+    if (signal) destinationOptions.cancel_rid = cancelRid;
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
-      signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
+      destinationOptions);
   } catch (error) {
     cleanup();
     throw signalState && signalState.aborted ? signalState.reason : error;

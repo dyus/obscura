@@ -14,13 +14,17 @@ use deno_core::v8;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
+use obscura_net::{ScriptFetchFacts, WireClass};
+#[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
     CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
     SameSiteContext, same_site,
 };
 #[cfg(feature = "render")]
-use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
+use obscura_net::ResourceRequest;
+#[cfg(any(feature = "render", feature = "stealth"))]
+use obscura_net::{RequestCredentials, RequestMode};
 use tokio::sync::Mutex;
 
 #[cfg(feature = "render")]
@@ -4808,16 +4812,23 @@ async fn op_fetch_url(
     #[serde] options: FetchOptions,
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
-    // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    // async-op code-generation limit with another positional argument. The
+    // shim packs the realm's own document URL and frame id next to the
+    // destination: an aliased OpState cannot tell the op which realm called,
+    // and the wire profile needs the realm document (referer, sec-fetch-site)
+    // plus the frame id (to walk to the top-level document for
+    // sec-fetch-storage-access).
+    let (destination, cancel_rid, realm_document_url, realm_frame_id) = match options {
+        FetchOptions::Destination(destination) => (destination, None, None, None),
+        FetchOptions::Cancelable { cancel_rid, destination, document_url, frame_id } => {
+            (destination, cancel_rid, document_url, frame_id)
+        }
     };
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+        destination, cancel.clone(), realm_document_url, realm_frame_id);
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
             .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
@@ -4829,13 +4840,76 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    Cancelable {
+        destination: String,
+        #[serde(default)]
+        cancel_rid: Option<u32>,
+        /// The calling realm's own document URL (bootstrap.js) and frame id.
+        /// The OpState is aliased across realms, so the op cannot derive them.
+        #[serde(default)]
+        document_url: Option<String>,
+        #[serde(default)]
+        frame_id: Option<u32>,
+    },
 }
+
+/// The documents a scripted request is signed against: the calling realm's
+/// own document, and the top-level document of the frame tree it belongs to.
+/// The OpState is aliased across realms, so the op cannot tell which realm
+/// called: the shim hands over the realm's document URL and frame id, and
+/// the top-level document comes from walking `parent_frame_id` to the page
+/// realm. A URL the shim left out or wrote unparsably falls back to the
+/// page's.
+#[cfg(feature = "stealth")]
+fn realm_documents(
+    state: &Rc<RefCell<OpState>>,
+    realm_document_url: Option<String>,
+    realm_frame_id: Option<u32>,
+) -> (String, String) {
+    let state = state.borrow();
+    let page_url = state.borrow::<SharedState>().borrow().url.clone();
+    let realm_document = realm_document_url
+        .filter(|document| !document.is_empty() && url::Url::parse(document).is_ok())
+        .unwrap_or_else(|| page_url.clone());
+
+    // Frame 0 is the page realm. The walk is bounded, a malformed tree must
+    // not spin; a frame whose parents cannot be followed to the page realm
+    // signs against its own document, as a page without frames does.
+    let mut top_document = realm_document.clone();
+    let mut current = realm_frame_id.unwrap_or(0);
+    if current != 0 {
+        if let Some(registry) = state.try_borrow::<Rc<RefCell<RealmStates>>>() {
+            let registry = registry.borrow();
+            for _ in 0..FRAME_WALK_LIMIT {
+                if current == 0 {
+                    top_document = page_url;
+
+                    break;
+                }
+                let Some(frame) = registry.by_frame_id(current) else {
+                    break;
+                };
+                let parent = frame.borrow().parent_frame_id;
+                if parent == current {
+                    break;
+                }
+                current = parent;
+            }
+        }
+    }
+
+    (realm_document, top_document)
+}
+
+/// How many frame parents `realm_documents` follows before it gives up.
+#[cfg(feature = "stealth")]
+const FRAME_WALK_LIMIT: u32 = 8;
 
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
     destination: String, cancel: Option<Rc<CancelHandle>>,
+    realm_document_url: Option<String>, realm_frame_id: Option<u32>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
@@ -4909,6 +4983,11 @@ async fn fetch_url_inner(
             gs.http_client.clone(),
         )
     };
+    #[cfg(feature = "stealth")]
+    let (realm_document, top_document) =
+        realm_documents(&state, realm_document_url, realm_frame_id);
+    #[cfg(not(feature = "stealth"))]
+    let _ = (realm_document_url, realm_frame_id);
     // The private-network opt-in is a BrowserContext policy, not only a
     // process-wide environment setting.  Navigation already honours the
     // context's configured HTTP client; scripted fetch/XHR must use the same
@@ -5247,6 +5326,8 @@ async fn fetch_url_inner(
                 custom_headers.clone(),
                 body.clone(),
                 page_origin.clone(),
+                realm_document,
+                top_document,
                 mode.clone(),
                 credentials,
                 callbacks.clone(),
@@ -5558,6 +5639,11 @@ fn fetch_response(
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
 /// handling lives inside StealthHttpClient::send_single, which shares the
 /// context jar. Request identity and destination survive transport selection.
+/// The fetch()/XHR hops carry the request's facts to the sender, which builds
+/// the request from the wire profile; the other destinations pass no facts
+/// and their request is built as before. The caller's header spelling is
+/// preserved for the wire: the profile's HTTP/1.1 view emits the names as the
+/// caller wrote them.
 #[cfg(feature = "stealth")]
 async fn stealth_fetch_all(
     state: Rc<RefCell<OpState>>,
@@ -5568,6 +5654,8 @@ async fn stealth_fetch_all(
     custom_headers: HashMap<String, String>,
     body: Vec<u8>,
     page_origin: String,
+    document_url: String,
+    top_document_url: String,
     mode: String,
     credentials: FetchCredentials,
     callbacks: Option<Arc<CallbackRegistry>>,
@@ -5585,10 +5673,31 @@ async fn stealth_fetch_all(
     let mut current_headers = custom_headers.clone();
     let mut redirects_followed: usize = 0;
     let mut redirected_from = Vec::new();
+    let mut origin_tainted = false;
     let mut crossed_origin = request_origin(&current_url)
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    // The initiator environment of this request, and the top-level document
+    // of its frame tree: sec-fetch-site, the referer and the origin are
+    // computed against the realm document, sec-fetch-storage-access against
+    // the top-level document (see ScriptFetchFacts).
+    let document = url::Url::parse(&document_url).ok().or_else(|| cookie_initiator.clone());
+    let top_document = url::Url::parse(&top_document_url).ok().or_else(|| document.clone());
+    // fetch()/XHR go through the wire profile; the other destinations pass
+    // no facts.
+    let on_profile = matches!(resource_type, ResourceType::Xhr | ResourceType::Fetch);
+    let wire_mode = match mode.as_str() {
+        "no-cors" => RequestMode::NoCors,
+        "same-origin" => RequestMode::SameOrigin,
+        "navigate" => RequestMode::Navigate,
+        _ => RequestMode::Cors,
+    };
+    let wire_credentials = match credentials {
+        FetchCredentials::Omit => RequestCredentials::Omit,
+        FetchCredentials::Include => RequestCredentials::Include,
+        FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+    };
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -5601,16 +5710,8 @@ async fn stealth_fetch_all(
             }
         };
 
-        let mut req_headers: HashMap<String, String> = HashMap::new();
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(&current_method, current_is_cross_origin) {
-            req_headers.insert("origin".to_string(), page_origin.clone());
-        }
-        for (k, v) in &current_headers {
-            req_headers.insert(k.to_lowercase(), v.clone());
-        }
-
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         let cookie_context = credentials_allowed.then(|| {
             if cookie_initiator
@@ -5622,6 +5723,33 @@ async fn stealth_fetch_all(
                 SameSiteContext::CrossSite
             }
         });
+        // The profile computes origin, referer and the sec-fetch-* values
+        // itself, so the profiled hop passes the caller's headers as they
+        // are; a hop without facts keeps the synthesized origin and the
+        // lowercased names.
+        let (facts, req_headers): (Option<ScriptFetchFacts>, HashMap<String, String>) = if on_profile {
+            let facts = ScriptFetchFacts {
+                class: WireClass::ScriptFetch,
+                mode: wire_mode,
+                credentials: wire_credentials,
+                document: document.clone(),
+                previous_url: redirected_from.last().cloned(),
+                origin_tainted,
+                cross_site_to_top_level_site: top_document
+                    .as_ref()
+                    .is_some_and(|top| !same_site(top, &parsed_current)),
+            };
+            (Some(facts), current_headers.clone())
+        } else {
+            let mut req_headers: HashMap<String, String> = HashMap::new();
+            if sends_origin_header(&current_method, current_is_cross_origin) {
+                req_headers.insert("origin".to_string(), page_origin.clone());
+            }
+            for (k, v) in &current_headers {
+                req_headers.insert(k.to_lowercase(), v.clone());
+            }
+            (None, req_headers)
+        };
         let r = stealth
             .send_single_headers_with_context(
                 &current_method,
@@ -5631,6 +5759,7 @@ async fn stealth_fetch_all(
                 cookie_context,
                 credentials_allowed,
                 fetch_max_body_bytes().min(64 * 1024 * 1024),
+                facts.as_ref(),
             )
             .await
             .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
@@ -5698,6 +5827,13 @@ async fn stealth_fetch_all(
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
+        // Fetch's origin-taint rule: a response whose origin differs from the
+        // document's origin redirected to a URL of another origin. A tainted
+        // hop sends Origin: null where it sends Origin at all.
+        origin_tainted |= document
+            .as_ref()
+            .is_none_or(|source| source.origin() != parsed_current.origin())
+            && next_url.origin() != parsed_current.origin();
         redirected_from.push(parsed_current);
         current_url = next_url.to_string();
     };
