@@ -7,6 +7,7 @@ pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
 pub mod stealth_platform;
+pub mod wire_profile;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 
@@ -26,6 +27,9 @@ pub use encoding::{
 pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
 pub use stealth_platform::StealthPlatform;
+pub use wire_profile::{
+    h1_header_name, wire_profile, WireClass, WireDestination, WireProfile, WireRequest,
+};
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
     StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
