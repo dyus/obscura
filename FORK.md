@@ -1,0 +1,216 @@
+# FORK.md
+
+This repository is a fork of [Obscura](https://github.com/h4ckf0r0day/obscura)
+that carries a short series of local commits on top of upstream `main`,
+rebased onto every upstream release. `AGENTS.md`, `CONTRIBUTING.md` and the rest
+of the tree are upstream's and stay as they are. This file is the only one that
+describes what is ours: why the fork exists, what the series changes, how it is
+verified, and how a release is cut.
+
+## Why the fork exists
+
+The chaturbate driver this fork serves runs one Obscura process per recording
+attempt and sends every request of the attempt through it: the room page, the
+requests its scripts make, and the media the page's player fetches. Upstream
+`main` at the base below cannot carry that.
+The series adds what is missing and nothing else:
+
+1. **Request signatures equal to Chromium's.** Upstream sends script `fetch()`
+   and XHR with the headers of a navigation (`sec-fetch-mode: navigate`,
+   `sec-fetch-dest: document`, the HTML `accept`), in its own order, and routes
+   CORS preflights through a second client. The fork gives every request class
+   (top-level navigation, iframe, subresource, script fetch and XHR, preflight,
+   WebSocket handshake) the header set, values and wire order Chromium 159
+   sends.
+2. **A response body written to a file from the net layer** (`Fork.fetchToDisk`):
+   a media segment no longer crosses CDP, so the limits of that path (a 16 MiB
+   message, a 30 s promise) stop applying to it.
+3. **A page `WebSocket`**, ported from upstream PR #1896 with its dial replaced
+   so the handshake goes through the stealth client, the proxy and the page's
+   cookie jar.
+
+Not changed: the TLS fingerprint (the emulation's Chrome profile stays as it
+is), rendering, WebGL, the embedding API.
+
+## Base, branches, tags
+
+- Remote `upstream` is `h4ckf0r0day/obscura`. `fork/main` is the series.
+- The base of the series is the merge-base of `fork/main` and `upstream/main`.
+  The first series stands on `d7f03a4f6effda4907c6ea2464120dc30bff32c5`
+  (v0.3.0 plus 136 commits).
+- Remote `origin` is the fork: it carries the series and upstream's tags.
+- Upstream's tags `v*` are pushed to `origin`: the version string is computed
+  from them. Releases of the fork are tagged `fork/<version>`.
+
+## The series
+
+One commit per change, in this order:
+
+| # | Commit | Where |
+|---|---|---|
+| 1 | `docs: FORK.md, the fork's own document` | this file |
+| 2 | `net: wire profile, one table of request signatures per request class` | `crates/obscura-net/src/wire_profile.rs`, its test |
+| 3 | `net: script fetch and XHR leave with the Chromium signature` | `wreq_client.rs`, `obscura-js/src/ops.rs`, `client.rs` |
+| 4 | `net: navigation and subresources leave in Chromium's order` | `wreq_client.rs`, `client.rs` |
+| 5 | `net: preflight goes through the stealth client` | `ops.rs`, `wreq_client.rs`, `client.rs` |
+| 6 | `cdp: Fork.fetchToDisk writes a response body to a file` | `obscura-cdp/src/domains/fork.rs`, `obscura-net/src/disk_sink.rs` |
+| 7 | `js: WebSocket for the page, handshake through the stealth client` | `obscura-js`, `wreq_client.rs` |
+| 8 | `chore: fork build, version and CI` | `scripts/fork/`, `.github/workflows/fork.yml` |
+
+The commits are additive: one new module and thin changes at the call sites, so
+a conflict after a rebase is resolved by calling the new API, never by merging
+text. The places upstream edits most, and where a rebase conflicts first:
+`send_single_headers_with_context`, `fetch_request` and the body-reading helpers
+in `crates/obscura-net/src/wreq_client.rs`; the header helpers in
+`crates/obscura-net/src/client.rs`; the fetch and preflight routes in
+`crates/obscura-js/src/ops.rs`; the script senders in
+`crates/obscura-browser/src/page.rs`; the `WebSocket` class in
+`crates/obscura-js/js/bootstrap.js`; `dispatch.rs` and `server.rs` in
+`crates/obscura-cdp`; the test registry `crates/obscura-cdp/tests/integration.rs`.
+
+## Gates
+
+Upstream's rules (`AGENTS.md`, `CONTRIBUTING.md`) apply unchanged: tests run
+with `cargo nextest` only, no bulk `cargo fmt`, commits in the
+`type(scope): summary` style without em dashes, the robustness guards stay.
+
+- **Every commit:** the tests of the crates it touches pass, and the tests of
+  this series pass: `cargo nextest run --release -p obscura-net --features
+  stealth`, `-p obscura-cdp --features stealth`, `-p obscura-js --features
+  stealth,render`. `OBSCURA_ALLOW_PRIVATE_NETWORK` stays unset: upstream's
+  tests of the private-network policy expect loopback to be refused. A test
+  of this series that needs loopback turns the switch on inside the test, as
+  upstream's loopback tests do (an `EnvOverride` guard in the test file;
+  nextest runs every test in a process of its own), never in the command.
+- **End of the series, before every push, after every rebase:** the whole
+  workspace, `cargo nextest run --release --features render --no-fail-fast`,
+  and `cargo deny check`.
+- **After every rebase:** the obstacle course and the performance comparison of
+  upstream (`CONTRIBUTING.md`), which need the companion `obscura-benchmark`
+  repository.
+- **Outside this repository, after the commits that touch the wire:** the
+  signature stand compares this binary's requests with a Chromium run, on
+  HTTP/1.1 and HTTP/2, and must be green: `bash
+  deployments/local/signature-check.sh` (`-chromium` checks the reference
+  itself). Its verdict is the arbiter after a rebase: for a request class where
+  upstream itself reached Chromium's signature, the change of this series for
+  that class is dropped.
+
+The binary that goes through the stand is built the way a release is (below).
+
+## Version and build
+
+- The version is `<git describe --tags --match 'v*' HEAD>` without the leading
+  `v`, plus `+fork.<N>`, where `N` is the number of commits of the series
+  (`git rev-list --count <base>..HEAD`); for example
+  `0.3.0-144-g1a2b3c4d+fork.8`. It is passed to the build as
+  `OBSCURA_VERSION` (read by `crates/obscura-cli/build.rs`; a build without it
+  falls back to upstream's own rules, a GitHub tag, an archive version or
+  `<package>-dev+<sha>`, none of which carries the marker). The `--match 'v*'` keeps the fork's own
+  release tag from shadowing the upstream tag on a release commit. The string
+  names the upstream tag, the distance and the commit; the release tag is
+  `fork/<version>` and a tag that disagrees with the version is a failed
+  build. The driver recognizes a fork build by `+fork.` in
+  `obscura --version` and pins the version together with the archive's
+  `SHA256SUMS`.
+- Build as upstream's release does, for the variant the driver uses:
+  `cargo build --locked --profile release-dist --target
+  x86_64-unknown-linux-gnu -p obscura-cli --bins --features render,stealth`, on
+  a runner with glibc 2.35 (Ubuntu 22.04) and upstream's Linux packages
+  (`cmake clang libclang-dev llvm-dev bubblewrap`). The artifact is named as
+  upstream names it, `obscura-x86_64-linux-stealth.tar.gz` with `obscura` and
+  `obscura-worker`, plus `SHA256SUMS`, `LICENSE` and this file.
+- Building and testing happen in a container with upstream's CI packages; no
+  build script of this tree runs on the host.
+
+## Rebase and release
+
+1. Fetch `upstream` and rebase `fork/main` onto the release tag. Resolve
+   conflicts by calling the new API.
+2. Run the gates above, including the stand and the obstacle course.
+3. Push `fork/main` and upstream's tags to `origin` (upstream's publishing
+   workflows stay disabled there), let the fork's workflow build the artifact,
+   and run the stand on the artifact.
+4. Tag `fork/<version>`, publish the release with `SHA256SUMS`, and update
+   the pinned version and checksum in the driver.
+
+## Upstream workflows
+
+`ci.yml` (pull requests and pushes to `main`), `release.yml` and `docker.yml`
+(both on tags `v*`), and `windows-package.yml` are upstream's and are left as
+they are in the tree; they are disabled in the settings of the fork before
+the first tag is pushed, so upstream's releases and images are never
+published from here. The fork's own workflow runs the gates
+and builds the artifact on every push of `fork/main`.
+
+## Contract with the driver
+
+What the binary gives the driver, and how the driver calls it.
+
+| Capability | Called by | Notes |
+|---|---|---|
+| Signatures of script fetch and XHR, preflight, navigation, subresources equal Chromium's | nothing: transparent to the JS gateway over `Runtime.evaluate` and to the page | the signature stand is the proof |
+| Preflight in the stealth build goes through the stealth client | nothing | the same TLS and `OBSCURA_PROXY` as the rest of the page |
+| A response body written to disk | CDP method `Fork.fetchToDisk`, event `Fork.fetchToDiskDone`, cancel `Fork.fetchToDiskCancel` | env `OBSCURA_SINK_DIR`; in a container the directory is mounted at the same path |
+| `WebSocket` of the page | nothing: `WebSocket` works from the page's scripts | the handshake goes through the stealth client |
+| Body cache of the page | env `OBSCURA_NETWORK_BODY_BUFFER_ENTRIES`, `OBSCURA_NETWORK_BODY_BUFFER_BYTES` (upstream's) | bodies written by the sink never enter the cache |
+| Build identity | `obscura --version` prints `obscura <version>`; the archive comes with `SHA256SUMS` | the driver keeps the expected version and checksum |
+
+### `Fork.fetchToDisk`
+
+```json
+{ "method": "Fork.fetchToDisk",
+  "params": { "url": "https://…", "path": "/abs/inside/sink/root/part.bin",
+              "timeoutMs": 120000, "maxBytes": 16777216 },
+  "sessionId": "<flat session of the page>" }
+```
+
+- **Answer:** `{ "job": "<number>" }` at once. `sessionId` selects the page:
+  its stealth client, cookie jar and document URL give the request its
+  signature and `referer`. `job` is a decimal number as a string from a process
+  counter and is never reused. A job belongs to the connection it came from:
+  its event and its cancellation reach only that connection.
+- **Errors of the method** (a JSON-RPC error, no file): `sink_disabled` when
+  `OBSCURA_SINK_DIR` is not set; `sink_unavailable` when the root does not
+  exist or is not writable; `invalid_path` when the path is relative, its
+  directory is missing, or it lies outside the root; `bad_params` when `url`,
+  `path` or `timeoutMs` is missing or cannot be parsed, or `sessionId` is
+  missing or unknown.
+- **`timeoutMs` is required:** it is the job's total deadline, enforced by the
+  job itself. `maxBytes` is optional.
+- **Event `Fork.fetchToDiskDone`** arrives on the same connection exactly once
+  and carries the page's `sessionId`. Always present: `job`, `sessionId`,
+  `status`, `path`, `bytesWritten`. Present when a response was received:
+  `httpStatus`, `headers`, `finalUrl`. Present when the status is not `done`:
+  `error`. The file is closed before the event; for `done` its size equals
+  `bytesWritten`.
+- **`Fork.fetchToDiskCancel {job}`** answers `{ "cancelled": true|false }`:
+  false when the job is unknown, has finished, or belongs to another
+  connection; a repeated call is harmless. Without `job` the method fails with
+  `bad_params`.
+- **The request** follows redirects like `fetch()` (`redirect: follow`, up to
+  20 hops, every hop signed); running out of hops ends in `network_error` with
+  no file. The size limit is `OBSCURA_FETCH_MAX_BODY_BYTES` (upstream's) unless
+  `maxBytes` is lower, counted in bytes written. The number of parallel jobs is
+  not limited here; the driver limits it.
+- **Not part of the contract:** the page cannot reach the sink (it is a CDP
+  method, not a JS API); `Fetch` interception neither sees nor pauses a job;
+  there is no push channel besides CDP events, so the JS gateway stays for
+  small bodies (playlists) with its limits; no `fsync` is done, a finished file
+  has the durability of any closed file.
+
+| `status` | When | File |
+|---|---|---|
+| `done` | the body was read and written whole | closed and complete, size equal to `bytesWritten`; an empty body leaves no file |
+| `http_error` | the response status is outside 2xx | none |
+| `network_error` | a connection, TLS, proxy or redirect-limit failure, before the first byte or in the middle of the body | none before the first byte; a partial file stays after it |
+| `timeout` | `timeoutMs` ran out | none before the first byte; a partial file stays after it |
+| `cancelled` | `Fork.fetchToDiskCancel` | none before the first byte; a partial file stays after it |
+| `too_large` | more than `maxBytes` was written | a partial file stays |
+| `io_error` | the file could not be created or written | a partial file stays if it was created |
+| `path_exists` | a file of that name exists when the file is created | none |
+
+Two rules cover the file for the driver: it exists exactly when `bytesWritten`
+is above zero, and it is complete exactly when the status is `done`. The file
+is created new (`O_EXCL`) at the first byte of the body inside a parent
+directory that exists and lies inside the canonical `OBSCURA_SINK_DIR`.
