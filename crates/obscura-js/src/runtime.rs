@@ -25997,6 +25997,220 @@ mod tests {
         assert!(!fetch_wire.contains("\r\nCookie:"), "{fetch_wire}");
     }
 
+    // A process variable set for the rest of the test's scope.
+    struct EnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    // The accept of a handshake key (RFC 6455: SHA-1 over the key and the
+    // fixed GUID, base64), what a WebSocket server answers with.
+    fn websocket_accept(key: &str) -> String {
+        use sha1::{Digest as _, Sha1};
+
+        let mut hasher = Sha1::new();
+        hasher.update(key.as_bytes());
+        hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hasher.finalize())
+    }
+
+    // A raw WebSocket server for one connection: it reads the handshake
+    // head, answers `101 Switching Protocols` with the accept of the key the
+    // head carried, sends one text frame, reads the client's first frame
+    // (masked: two header bytes, four mask bytes, the payload) and hands its
+    // text to the second channel, then closes.
+    fn stealth_ws_listener() -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<String>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (head_tx, head_rx) = std::sync::mpsc::channel();
+        let (text_tx, text_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&request).to_string();
+            let Some(key) = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            }) else {
+                return;
+            };
+            let _ = head_tx.send(head);
+            let answer = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                websocket_accept(&key)
+            );
+            if stream.write_all(answer.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.write_all(b"\x81\x05hello");
+            let mut header = [0u8; 2];
+            if stream.read_exact(&mut header).is_err() {
+                return;
+            }
+            let mut rest = vec![0u8; 4 + (header[1] & 0x7f) as usize];
+            if stream.read_exact(&mut rest).is_err() {
+                return;
+            }
+            let text: Vec<u8> = rest[4..]
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ rest[index % 4])
+                .collect();
+            let _ = text_tx.send(String::from_utf8_lossy(&text).to_string());
+            let _ = stream.write_all(b"\x88\x02\x03\xe8");
+            // The client answers the close and hangs up; the read returns then.
+            let _ = stream.read(&mut buffer);
+        });
+        (address, head_rx, text_rx)
+    }
+
+    // A listener that takes the connection and never answers: the handshake
+    // of a socket that must time out.
+    fn silent_listener() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                // Two reads: the request, then the client giving up.
+                let _ = stream.read(&mut buffer);
+                let _ = stream.read(&mut buffer);
+            }
+        });
+        address
+    }
+
+    // The page's WebSocket on a stealth page goes out through the page's
+    // stealth client: the handshake carries the profile's head with the page
+    // document's origin, the upgrade completes from the page's `new
+    // WebSocket`, a server frame reaches the page and the page's frame
+    // reaches the server.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_page_websocket_dials_through_the_page_client() {
+        let (address, heads, texts) = stealth_ws_listener();
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        let source = format!(
+            r#"(async () => {{
+                const ws = new WebSocket("ws://{address}/");
+                const state = {{ heard: "", failed: false }};
+                ws.onerror = () => {{ state.failed = true; }};
+                ws.onmessage = (event) => {{ state.heard = event.data; }};
+                for (let i = 0; i < 300 && !state.heard; i++) {{
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }}
+                if (ws.readyState === 1) ws.send("from-page");
+                for (let i = 0; i < 300 && ws.readyState !== 3; i++) {{
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }}
+                return {{ heard: state.heard, failed: state.failed, readyState: ws.readyState }};
+            }})()"#
+        );
+        let evaluated = rt.evaluate_for_cdp(&source, true, true).await.unwrap();
+        let value = evaluated
+            .value
+            .clone()
+            .expect(&format!("evaluation returned no value: {evaluated:?}"));
+        assert_eq!(
+            value,
+            serde_json::json!({ "heard": "hello", "failed": false, "readyState": 3 })
+        );
+
+        let head = next_request(&heads);
+        assert!(head.starts_with("GET / HTTP/1.1\r\n"), "{head}");
+        for line in [
+            format!("Host: {address}"),
+            "Connection: Upgrade".to_string(),
+            "Upgrade: websocket".to_string(),
+            "Origin: http://example.com".to_string(),
+            "Sec-WebSocket-Version: 13".to_string(),
+        ] {
+            assert!(head.contains(&format!("{line}\r\n")), "{line} missing from: {head}");
+        }
+        assert!(head.contains("\r\nSec-WebSocket-Key: "), "{head}");
+        assert_eq!(
+            texts
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the page's frame"),
+            "from-page"
+        );
+    }
+
+    // A server that takes the connection and never answers ends the page's
+    // socket inside the fetch route's timeout, instead of leaving it
+    // connecting forever.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_page_websocket_fails_when_the_handshake_stalls() {
+        let _timeout = EnvVar::set("OBSCURA_FETCH_TIMEOUT_MS", "300");
+        let address = silent_listener();
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        let source = format!(
+            r#"(async () => {{
+                const ws = new WebSocket("ws://{address}/");
+                const state = {{ failed: false }};
+                ws.onerror = () => {{ state.failed = true; }};
+                ws.onclose = () => {{ state.failed = true; }};
+                const started = Date.now();
+                for (let i = 0; i < 500 && !state.failed; i++) {{
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }}
+                return {{ failed: state.failed, readyState: ws.readyState, elapsedMs: Date.now() - started }};
+            }})()"#
+        );
+        let evaluated = rt.evaluate_for_cdp(&source, true, true).await.unwrap();
+        let value = evaluated
+            .value
+            .clone()
+            .expect(&format!("evaluation returned no value: {evaluated:?}"));
+        assert_eq!(value["failed"], serde_json::json!(true), "{value}");
+        assert_eq!(value["readyState"], serde_json::json!(3), "{value}");
+        assert!(value["elapsedMs"].as_u64().unwrap() < 10_000, "{value}");
+    }
+
     // The answers of the preflight tests' raw listener. The first three
     // belong to tests that only the stealth transport has.
     #[cfg(feature = "stealth")]

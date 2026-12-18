@@ -55,8 +55,9 @@ One commit per change, in this order:
 | 5 | `net: navigation and subresources leave in Chromium's order` | `crates/obscura-net/src/wreq_client.rs` (`fetch_request`, `WireFacts`), `crates/obscura-net/src/client.rs` (`ResourceRequest.top_level_document`), `crates/obscura-net/src/wire_profile.rs` (`sec-fetch-user`, `content-length` slots), `crates/obscura-js/src/ops.rs` (the frame routes of `stealth_fetch_all`), `crates/obscura-js/src/module_loader.rs`, `crates/obscura-browser/src/page.rs` (the script and frame-script senders) |
 | 6 | `net: the preflight goes through the page's identity` | `crates/obscura-js/src/ops.rs` (preflight route and its plain path), `crates/obscura-net/src/wreq_client.rs` (`send_preflight`), tests in `crates/obscura-js/src/runtime.rs` and `crates/obscura-net/src/wreq_client.rs` |
 | 7 | `cdp: Recu.fetchToDisk writes a response body to a file` | `obscura-cdp/src/domains/recu.rs`, `obscura-net/src/disk_sink.rs` |
-| 8 | `js: WebSocket for the page, handshake through the stealth client` | `obscura-js`, `wreq_client.rs` |
-| 9 | `chore: fork build, version and CI` | `scripts/fork/`, `.github/workflows/fork.yml` |
+| 8 | `fix(js): implement page WebSocket transport` | `crates/obscura-js/js/bootstrap.js`, `crates/obscura-js/src/ops.rs`, `crates/obscura-js/tests/websocket.rs`, `crates/obscura-js/Cargo.toml`, workspace `Cargo.toml` (carried from upstream PR #1896) |
+| 9 | `net: the WebSocket handshake goes through the page's identity` | `crates/obscura-net/src/wreq_client.rs` (the dial and its wire test), `crates/obscura-js/src/ops.rs`, `crates/obscura-net/Cargo.toml`, workspace `Cargo.toml` and `Cargo.lock` (the tungstenite TLS feature off again) |
+| 10 | `chore: fork build, version and CI` | `scripts/fork/`, `.github/workflows/fork.yml` |
 
 The commits are additive: one new module and thin changes at the call sites, so
 a conflict after a rebase is resolved by calling the new API, never by merging
@@ -226,3 +227,28 @@ Two rules cover the file for the driver: it exists exactly when `bytesWritten`
 is above zero, and it is complete exactly when the status is `done`. The file
 is created new (`O_EXCL`) at the first byte of the body inside a parent
 directory that exists and lies inside the canonical `OBSCURA_SINK_DIR`.
+
+### `WebSocket` of the page
+
+The page's `WebSocket` is the transport of upstream PR #1896 (its page layer
+and its tests, carried as they are) with the dial replaced: the handshake
+goes through the page's stealth client, so it leaves with the page's TLS
+identity, its `OBSCURA_PROXY` and its cookie jar, signed as the wire profile's
+handshake class. Opening, text and binary frames, ping/pong and a clean close
+work. `wss://` needs the stealth build; the plain build dials `ws://` only.
+
+- **The dial is bounded:** the connect and the handshake each get the fetch
+  route's timeout (`OBSCURA_FETCH_TIMEOUT_MS`, 30 s by default). A host that
+  drops packets, or takes the connection and never answers, fails the socket
+  instead of leaving it connecting.
+- **Deviations from a browser, kept as the carried layer has them:**
+  `new WebSocket(url, protocols)` sends no `Sec-WebSocket-Protocol` and
+  `protocol` stays the first name given; `close()` accepts the reserved codes
+  1001 to 1004 and 1007 to 1014, which a browser refuses;
+  `sec-websocket-extensions` is not offered, because the tungstenite in the
+  tree has no `permessage-deflate` (the stand excludes that header by name).
+- **The page's scripts are trusted, as they are everywhere in this engine.**
+  The ops take the calling realm's document and frame id as the script states
+  them, and every realm of a page shares one resource table: a script can
+  reach another realm's socket, or fetch body, by resource id. The engine
+  draws no boundary between a page and the frames it embeds.

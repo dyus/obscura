@@ -28,13 +28,15 @@ use obscura_net::ResourceRequest;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_tls,
+    client_async,
     tungstenite::{
         client::IntoClientRequest,
         protocol::{CloseFrame, frame::coding::CloseCode},
         Message as WebSocketMessage,
     },
 };
+#[cfg(feature = "stealth")]
+use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
 #[cfg(feature = "render")]
 use serde::Deserialize;
@@ -9849,11 +9851,22 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
     })
 }
 
-type ObscuraWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+/// The sink and stream of one WebSocket, boxed so both dials share the
+/// resource: the carried dial hands over a plain TCP stream, the stealth dial
+/// hands over the upgraded connection of the stealth client.
+type ObscuraWsSink = std::pin::Pin<
+    Box<dyn futures_util::Sink<WebSocketMessage, Error = tokio_tungstenite::tungstenite::Error> + Send>,
+>;
+type ObscuraWsStream = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<Item = Result<WebSocketMessage, tokio_tungstenite::tungstenite::Error>>
+            + Send,
+    >,
+>;
 
 struct WebSocketResource {
-    sink: Mutex<futures_util::stream::SplitSink<ObscuraWebSocket, WebSocketMessage>>,
-    stream: Mutex<futures_util::stream::SplitStream<ObscuraWebSocket>>,
+    sink: Mutex<ObscuraWsSink>,
+    stream: Mutex<ObscuraWsStream>,
     cancel: Rc<CancelHandle>,
     closed: std::sync::atomic::AtomicBool,
 }
@@ -9892,12 +9905,37 @@ fn validate_ws_addresses(
     Ok(())
 }
 
+
+/// The dial is bounded like the fetch route: the connect and the handshake
+/// each get `OBSCURA_FETCH_TIMEOUT_MS`, so a host that drops packets or
+/// stalls after accept fails the socket instead of leaving its promise
+/// unsettled.
+const WS_DIAL_TIMEOUT: &str =
+    "WebSocket connection failed: the dial did not finish before the fetch timeout (OBSCURA_FETCH_TIMEOUT_MS)";
+const WS_CONNECT_TIMEOUT: &str =
+    "the connect did not finish before the fetch timeout (OBSCURA_FETCH_TIMEOUT_MS)";
+
+/// The calling realm's document, the way the fetch shim hands it over: an
+/// aliased OpState cannot tell which realm called, and a frame's socket
+/// carries the origin of the frame's document.
+#[derive(serde::Deserialize)]
+struct WsConnectOptions {
+    #[serde(default)]
+    document_url: Option<String>,
+    #[serde(default)]
+    frame_id: Option<u32>,
+}
+
 #[op2]
 #[string]
 async fn op_ws_connect(
     state: Rc<RefCell<OpState>>,
     #[string] url: String,
+    #[serde] options: WsConnectOptions,
 ) -> Result<String, deno_error::JsErrorBox> {
+    let WsConnectOptions { document_url, frame_id } = options;
+    #[cfg(not(feature = "stealth"))]
+    let _ = (document_url, frame_id);
     let mut gate_url = url::Url::parse(&url)
         .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?;
     let scheme = match gate_url.scheme() {
@@ -9907,6 +9945,7 @@ async fn op_ws_connect(
             "Forbidden WebSocket scheme '{other}' - only ws and wss are allowed"
         ))),
     };
+    let secure = scheme == "https";
     gate_url.set_scheme(scheme).map_err(|_| {
         deno_error::JsErrorBox::generic("Could not validate WebSocket URL")
     })?;
@@ -9918,6 +9957,31 @@ async fn op_ws_connect(
     };
     if let Err(reason) = validate_fetch_url(&gate_url, allow_private_network) {
         return Err(deno_error::JsErrorBox::generic(reason));
+    }
+
+    // The carried dial below has no TLS of its own, and the fork keeps one
+    // TLS identity for the page (the emulation's): wss goes out only through
+    // the stealth client. Checked before the dial work so the error does not
+    // depend on DNS.
+    #[cfg(feature = "stealth")]
+    {
+        let has_stealth_client = {
+            let op_state = state.borrow();
+            let shared = op_state.borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            gs.stealth_client.is_some()
+        };
+        if secure && !has_stealth_client {
+            return Err(deno_error::JsErrorBox::generic(
+                "wss:// needs the page's stealth client: this dial carries no TLS identity of its own",
+            ));
+        }
+    }
+    #[cfg(not(feature = "stealth"))]
+    if secure {
+        return Err(deno_error::JsErrorBox::generic(
+            "wss:// needs the page's stealth client: this dial carries no TLS identity of its own",
+        ));
     }
 
     let host = gate_url.host_str()
@@ -9938,12 +10002,58 @@ async fn op_ws_connect(
         return Err(deno_error::JsErrorBox::generic(reason));
     }
 
+    // The page's WebSocket goes out through the page's stealth client when
+    // the page has one: one TLS identity, one proxy and one cookie jar for
+    // everything the page sends, and the handshake head of the wire profile.
+    #[cfg(feature = "stealth")]
+    {
+        let stealth = {
+            let op_state = state.borrow();
+            let shared = op_state.borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            gs.stealth_client.clone()
+        };
+        if let Some(stealth) = stealth {
+            let ws_url = url::Url::parse(&url)
+                .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?;
+            let (realm_document, _) = realm_documents(&state, document_url, frame_id);
+            let document = url::Url::parse(&realm_document).ok();
+            // The per-connection nonce RFC 6455 asks the client to draw.
+            let mut key_bytes = [0u8; 16];
+            getrandom::getrandom(&mut key_bytes)
+                .map_err(|error| deno_error::JsErrorBox::generic(format!("WebSocket key generation failed: {error}")))?;
+            let key = BASE64.encode(key_bytes);
+            let handshake = tokio::time::timeout(
+                fetch_timeout(),
+                stealth.websocket_handshake(&ws_url, document.as_ref(), &key),
+            )
+            .await;
+            let upgraded = match handshake {
+                Ok(result) => result.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?,
+                Err(_) => return Err(deno_error::JsErrorBox::generic(WS_DIAL_TIMEOUT)),
+            };
+            let ws = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
+            let (sink, stream) = ws.split();
+            let rid = state.borrow_mut().resource_table.add(WebSocketResource {
+                sink: Mutex::new(Box::pin(sink)),
+                stream: Mutex::new(Box::pin(stream)),
+                cancel: CancelHandle::new_rc(),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            });
+            return Ok(rid.to_string());
+        }
+    }
+
     let mut socket = None;
     let mut last_error = None;
     for address in addresses {
-        match TcpStream::connect(address).await {
-            Ok(stream) => { socket = Some(stream); break; }
-            Err(error) => last_error = Some(error),
+        match tokio::time::timeout(fetch_timeout(), TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => { socket = Some(stream); break; }
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => last_error = Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                WS_CONNECT_TIMEOUT,
+            )),
         }
     }
     let socket = socket.ok_or_else(|| {
@@ -9958,13 +10068,17 @@ async fn op_ws_connect(
     let request = normalized_url.into_client_request().map_err(|error| {
         deno_error::JsErrorBox::generic(format!("Invalid WebSocket request: {error}"))
     })?;
-    let (ws, _) = client_async_tls(request, socket).await.map_err(|error| {
-        deno_error::JsErrorBox::generic(format!("WebSocket handshake failed: {error}"))
-    })?;
+    let handshake = tokio::time::timeout(fetch_timeout(), client_async(request, socket)).await;
+    let (ws, _) = match handshake {
+        Ok(result) => result.map_err(|error| {
+            deno_error::JsErrorBox::generic(format!("WebSocket handshake failed: {error}"))
+        })?,
+        Err(_) => return Err(deno_error::JsErrorBox::generic(WS_DIAL_TIMEOUT)),
+    };
     let (sink, stream) = ws.split();
     let rid = state.borrow_mut().resource_table.add(WebSocketResource {
-        sink: Mutex::new(sink),
-        stream: Mutex::new(stream),
+        sink: Mutex::new(Box::pin(sink)),
+        stream: Mutex::new(Box::pin(stream)),
         cancel: CancelHandle::new_rc(),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
