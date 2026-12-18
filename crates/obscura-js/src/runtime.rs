@@ -2461,6 +2461,16 @@ impl ObscuraJsRuntime {
         let misses = state.render_resources.take_sync_misses();
         let mut requests = Vec::new();
         for (url, profile, is_font) in misses {
+            // A cache-only layout that ran between a load's end and the
+            // apply of its answer asked for bytes that are stored since:
+            // loading them again would send the request a second time.
+            let stored = match profile {
+                Some(profile) => state.render_resources.has_live_image_outcome(&url, profile),
+                None => state.render_resources.has_live_outcome(&url),
+            };
+            if stored {
+                continue;
+            }
             // Fetch interception patterns pause requests; they are not a URL
             // blocklist. Static renderer resources currently pass through,
             // while Network.setBlockedURLs remains authoritative here.
@@ -6951,6 +6961,61 @@ mod tests {
         assert_eq!(rt.apply_render_resource_results(), 1);
         assert!(!rt.has_pending_render_resources());
         assert!(rt.render_resource_is_known(&url));
+    }
+
+    /// A cache-only layout that runs between a load's end and the apply of
+    /// its answer asks for bytes that the apply stores right after; the
+    /// miss must not start a second request for them. On the signature
+    /// stand of recu-dvr the same page loaded both of its images twice.
+    #[cfg(feature = "render")]
+    #[test]
+    fn a_layout_miss_taken_after_its_load_was_applied_loads_nothing() {
+        let url = "https://example.test/a.svg".to_string();
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::new()));
+        rt.set_dom(parse_html(&format!(
+            "<html><body><img src=\"{url}\"></body></html>"
+        )));
+        rt.set_url("https://example.test/page");
+        let generation = rt.document_generation();
+        let profile = crate::ops::ImageRequestProfile::NoCorsInclude;
+        let requests = rt.mark_render_resources_in_flight(vec![(url.clone(), Some(profile), false)]);
+        assert_eq!(requests.len(), 1);
+
+        // A cache-only layout asks for the image while its load is still in
+        // flight: the cache has nothing, so the ask is a miss.
+        rt.set_viewport(320.0, 240.0);
+        rt.screenshot_prepared((320.0, 240.0), Some("https://example.test/page"))
+            .unwrap();
+        assert!(rt.state.borrow().render_resources.has_sync_misses());
+
+        // The load answers; the miss is taken after the answer is applied.
+        let body = std::sync::Arc::<[u8]>::from(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"></svg>"##
+                .as_slice(),
+        );
+        let tx = rt.state.borrow().render_resource_tx.clone();
+        tx.send(crate::ops::RenderResourceLoad {
+            generation,
+            url: url.clone(),
+            profile: Some(profile),
+            image_request_generation: None,
+            is_font: false,
+            network_event: None,
+            response: Some(crate::ops::RenderResourceResponse {
+                url: url.clone(),
+                status: 200,
+                headers: Default::default(),
+                body,
+            }),
+        })
+        .unwrap();
+        assert_eq!(rt.service_render_resources(), 1, "the answer stored its bytes");
+        assert!(
+            !rt.has_pending_render_resources(),
+            "the stale miss must not start a second load of stored bytes"
+        );
+        assert!(rt.render_image_resource_is_known(&url, profile));
     }
 
     /// A runtime with only the stealth client installed has a page transport
