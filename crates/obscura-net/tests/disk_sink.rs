@@ -143,6 +143,8 @@ struct ServerState {
     /// The fixture noticed the client half of a body connection going away:
     /// a write failed after the sink aborted the request.
     closed: AtomicBool,
+    /// The raw request heads the fixture received, in arrival order.
+    requests: std::sync::Mutex<Vec<String>>,
 }
 
 struct Server {
@@ -161,6 +163,17 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         self.state.closed.load(Ordering::Relaxed)
+    }
+
+    /// The last raw request head the fixture received.
+    fn last_request(&self) -> String {
+        self.state
+            .requests
+            .lock()
+            .expect("request log lock")
+            .last()
+            .cloned()
+            .expect("the fixture saw the request")
     }
 }
 
@@ -197,6 +210,11 @@ async fn serve() -> Server {
                     }
                 }
                 let request = String::from_utf8_lossy(&head);
+                state
+                    .requests
+                    .lock()
+                    .expect("request log lock")
+                    .push(request.to_string());
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 route(&mut socket, &path, &state).await;
             });
@@ -258,6 +276,23 @@ async fn route(socket: &mut tokio::net::TcpStream, path: &str, state: &ServerSta
             let _ = socket
                 .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno")
                 .await;
+        }
+        // /refused: the refusal shape the driver has to classify, a short
+        // text body (`w3: <code>`).
+        "refused" => {
+            let _ = socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nw3: banned\n")
+                .await;
+        }
+        // /bigrefused: a refusal whose body passes the event's 4096-byte cap.
+        "bigrefused" => {
+            let body = "ab".repeat(2500);
+            let head = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
         }
         // /redirect/{n}: n hops, then a 16 KiB body.
         "redirect" => {
@@ -381,8 +416,78 @@ async fn non_2xx_leaves_no_file_and_carries_the_response() {
     assert_eq!(outcome.status, SinkStatus::HttpError);
     assert_eq!(outcome.http_status, Some(500));
     assert!(outcome.headers.is_some());
+    assert_eq!(outcome.body_head.as_deref(), Some("no"));
     assert!(outcome.error.is_some());
     assert!(!path.exists(), "a non-2xx answer must leave no file");
+}
+
+#[tokio::test]
+async fn a_refused_answer_reports_http_error_with_the_body_head_and_no_file() {
+    let root = sink_root();
+    let server = serve().await;
+    let path = root.dir.path().join("refused.bin");
+    let outcome = run_sink_job(
+        client(),
+        job_spec(&server.origin, "refused", path.clone(), 10_000, None),
+        cancel_channel().1,
+    )
+    .await;
+    assert_eq!(outcome.status, SinkStatus::HttpError);
+    assert_eq!(outcome.http_status, Some(403));
+    assert_eq!(outcome.body_head.as_deref(), Some("w3: banned\n"));
+    assert!(outcome.headers.is_some());
+    assert!(!path.exists(), "a refused answer writes no file");
+}
+
+#[tokio::test]
+async fn a_refused_body_longer_than_the_cap_is_cut_at_4096_bytes() {
+    let root = sink_root();
+    let server = serve().await;
+    let path = root.dir.path().join("bigrefused.bin");
+    let outcome = run_sink_job(
+        client(),
+        job_spec(&server.origin, "bigrefused", path.clone(), 10_000, None),
+        cancel_channel().1,
+    )
+    .await;
+    assert_eq!(outcome.status, SinkStatus::HttpError);
+    let body_head = outcome.body_head.expect("the refused body's head");
+    assert_eq!(body_head.len(), 4096, "cut at the cap");
+    assert_eq!(body_head, "ab".repeat(2048), "the first bytes");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn the_sink_request_carries_no_cookie_and_no_storage_access() {
+    let root = sink_root();
+    let server = serve().await;
+    let path = root.dir.path().join("wire.bin");
+    let outcome = run_sink_job(
+        client(),
+        job_spec(&server.origin, "body/1", path.clone(), 30_000, None),
+        cancel_channel().1,
+    )
+    .await;
+    assert_eq!(outcome.status, SinkStatus::Done, "{:?}", outcome.error);
+    let request = server.last_request();
+    let lines: Vec<String> = request
+        .lines()
+        .map(|line| line.to_ascii_lowercase())
+        .collect();
+    assert!(
+        lines.iter().any(|line| line.starts_with("sec-fetch-site:")),
+        "the fixture saw the profiled head: {request}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("cookie:")),
+        "credentials default: no cookie travels to the CDN: {request}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("sec-fetch-storage-access:")),
+        "credentials not include: no storage-access header: {request}"
+    );
 }
 
 #[tokio::test]

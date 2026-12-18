@@ -380,6 +380,10 @@ async fn answers_a_job_and_delivers_one_done_event() {
     assert!(params["headers"].is_object());
     assert!(params["finalUrl"].is_string());
     assert!(params.get("error").is_none());
+    assert!(
+        params.get("bodyHead").is_none(),
+        "a 2xx body streams into the file; the event carries no body head"
+    );
     // Closed before the event: by the time the event is read the file is
     // complete on disk.
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 2 * MIB);
@@ -423,6 +427,10 @@ async fn http_error_event_carries_status_headers_and_error() {
     assert_eq!(event["params"]["status"], "http_error");
     assert_eq!(event["params"]["httpStatus"], 502);
     assert!(event["params"]["headers"].is_object());
+    assert_eq!(
+        event["params"]["bodyHead"], "no",
+        "the head of the refused body"
+    );
     assert!(event["params"]["error"].is_string());
     assert!(!path.exists(), "a non-2xx answer leaves no file");
 }

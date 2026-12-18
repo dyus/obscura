@@ -190,7 +190,8 @@ fn sink_path_error_message(error: &SinkPathError) -> String {
 
 /// The one completion event of a job, closed set of fields: always `job`,
 /// `sessionId`, `status`, `path`, `bytesWritten`; `httpStatus`, `headers`
-/// and `finalUrl` when a response arrived; `error` when the status is not
+/// and `finalUrl` when a response arrived; `bodyHead` for a refused answer
+/// (`http_error`), the head of its body; `error` when the status is not
 /// `done`. The file is closed before this is sent, and for `done` its size
 /// equals `bytesWritten`.
 fn done_event(job: u64, session: &str, path: &str, outcome: &SinkOutcome) -> Value {
@@ -209,6 +210,9 @@ fn done_event(job: u64, session: &str, path: &str, outcome: &SinkOutcome) -> Val
     }
     if let Some(final_url) = &outcome.final_url {
         event_params["finalUrl"] = json!(final_url.as_str());
+    }
+    if let Some(body_head) = &outcome.body_head {
+        event_params["bodyHead"] = json!(body_head);
     }
     if outcome.status != SinkStatus::Done {
         event_params["error"] = json!(outcome

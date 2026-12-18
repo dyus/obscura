@@ -216,8 +216,9 @@ impl SinkStatus {
 
 /// What one job ended with. `headers` and `http_status` travel whenever a
 /// response was received, including a mid-body failure and a timeout or
-/// cancel past the head; `final_url` likewise. `error` carries a
-/// human-readable reason for every status but `done`.
+/// cancel past the head; `final_url` likewise. `body_head` travels only
+/// with `http_error`, the head of the refused body (see [`BODY_HEAD_BYTES`]).
+/// `error` carries a human-readable reason for every status but `done`.
 #[derive(Debug)]
 pub struct SinkOutcome {
     pub status: SinkStatus,
@@ -225,6 +226,7 @@ pub struct SinkOutcome {
     pub http_status: Option<u16>,
     pub headers: Option<HashMap<String, String>>,
     pub final_url: Option<Url>,
+    pub body_head: Option<String>,
     pub error: Option<String>,
 }
 
@@ -254,12 +256,12 @@ fn default_max_body_bytes() -> u64 {
 }
 
 /// The write progress an abort path still needs: how many bytes reached the
-/// file and whether a response head (which one) made it before the future
-/// was dropped.
+/// file and whether a response head (which one, and for a refused answer
+/// the head of its body) made it before the future was dropped.
 #[derive(Default)]
 struct SinkProgress {
     written: AtomicU64,
-    head: Mutex<Option<(u16, HashMap<String, String>, Url)>>,
+    head: Mutex<Option<(u16, HashMap<String, String>, Url, Option<String>)>>,
 }
 
 impl SinkProgress {
@@ -268,12 +270,13 @@ impl SinkProgress {
         let error = error.map(str::to_string);
         let head = self.head.lock().expect("head lock").clone();
         match head {
-            Some((http_status, headers, final_url)) => SinkOutcome {
+            Some((http_status, headers, final_url, body_head)) => SinkOutcome {
                 status,
                 bytes_written: self.written.load(Ordering::Relaxed),
                 http_status: Some(http_status),
                 headers: Some(headers),
                 final_url: Some(final_url),
+                body_head,
                 error,
             },
             None => SinkOutcome {
@@ -282,6 +285,7 @@ impl SinkProgress {
                 http_status: None,
                 headers: None,
                 final_url: None,
+                body_head: None,
                 error,
             },
         }
@@ -356,6 +360,56 @@ pub async fn run_sink_job(
     progress.outcome(aborted, Some(error))
 }
 
+/// The facts of every sink hop: the request is signed as the class script
+/// fetch of the page that owns the session, with fetch's credentials
+/// `default` (`SameOrigin`), and the session's page doubles as the
+/// top-level document of the storage-access decision.
+fn sink_facts(spec: &SinkJobSpec, previous: Option<Url>, origin_tainted: bool) -> WireFacts {
+    WireFacts {
+        class: WireClass::ScriptFetch,
+        mode: RequestMode::Cors,
+        credentials: RequestCredentials::SameOrigin,
+        document: spec.document.clone(),
+        top_level_document: None,
+        previous_url: previous,
+        origin_tainted,
+        browser_started: false,
+    }
+}
+
+/// Fetch's credentials-`default` rule for one hop: the jar's cookies travel
+/// only to a URL of the document's own origin, and only such an answer may
+/// store its cookies. No document means no origin to be same-origin to, so
+/// none.
+fn hop_takes_cookies(document: Option<&Url>, url: &Url) -> bool {
+    document.is_some_and(|document| document.origin() == url.origin())
+}
+
+/// How much of a refused body the completion event carries. The refusals
+/// the driver classifies are short texts (`w3: <code>`, Cloudflare markers);
+/// the cap keeps a hostile answer from parking megabytes in the event.
+const BODY_HEAD_BYTES: usize = 4096;
+
+/// The head of a refused body: at most [`BODY_HEAD_BYTES`] bytes of the
+/// decoded stream, as lossy UTF-8 (invalid bytes become the replacement
+/// char, so the event's JSON string is always valid). An error mid-read
+/// keeps the bytes the body yielded before it.
+async fn read_body_head(response: wreq::Response) -> String {
+    let stream = response.bytes_stream();
+    futures_util::pin_mut!(stream);
+    let mut head = Vec::new();
+    while head.len() < BODY_HEAD_BYTES {
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                let take = (BODY_HEAD_BYTES - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..take]);
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 /// The request and the streaming write. Redirects are followed like the
 /// scripted fetch route follows them: up to 20 hops, each hop re-signed with
 /// its own facts, the 21st ending the job with `network_error` and no file.
@@ -384,31 +438,30 @@ async fn stream_to_file(
         }
         // The request is signed as the class script fetch of the page that
         // owns the session: its document decides sec-fetch-site, the referer
-        // and the origin, per redirect hop like the fetch route does. The
-        // sink fetches with the page's cookie jar (credentials include),
-        // which is what the driver needs for signed CDN URLs. The session's
-        // page is the top-level document of the request: the profile falls
-        // back to the document for the storage-access decision, which is
+        // and the origin, per redirect hop like the fetch route does.
+        // Credentials are fetch's `default` (`SameOrigin`): the jar's cookies
+        // travel only to a URL of the document's own origin and a cross-site
+        // answer stores none, because the player's signed CDN URLs carry
+        // their authorization in the query and the real player's media
+        // requests carry no cookie. Credentials not include also keep
+        // `sec-fetch-storage-access` off the request, which is the browser's
+        // rule for a script fetch that is not credentials-include. The
+        // session's page is the top-level document of the request: the
+        // profile falls back to the document for that decision, which is
         // what a request of the top-level page is signed against.
-        let facts = WireFacts {
-            class: WireClass::ScriptFetch,
-            mode: RequestMode::Cors,
-            credentials: RequestCredentials::Include,
-            document: spec.document.clone(),
-            top_level_document: None,
-            previous_url: previous.clone(),
-            origin_tainted,
-            browser_started: false,
-        };
-        let cookie_context = same_site_context_for(spec.document.as_ref(), &current);
+        let facts = sink_facts(&spec, previous.clone(), origin_tainted);
+        // The cookie decision is the credentials one, evaluated per hop like
+        // the fetch route evaluates it: a redirected-away origin stops
+        // taking cookies at its first cross-origin hop.
+        let takes_cookies = hop_takes_cookies(spec.document.as_ref(), &current);
         let head = match client
             .send_single_streaming_with_context(
                 "GET",
                 &current,
                 &HashMap::new(),
                 &[],
-                Some(cookie_context),
-                true,
+                takes_cookies.then(|| same_site_context_for(spec.document.as_ref(), &current)),
+                takes_cookies,
                 &facts,
             )
             .await
@@ -431,6 +484,7 @@ async fn stream_to_file(
                     head.status,
                     head.headers.clone(),
                     head.url.clone(),
+                    None,
                 ));
                 return progress.outcome(
                     SinkStatus::NetworkError,
@@ -447,17 +501,29 @@ async fn stream_to_file(
         break head;
     };
 
-    progress.head.lock().expect("head lock").replace((
-        head.status,
-        head.headers.clone(),
-        head.url.clone(),
-    ));
+    // A refused answer carries a short text body the driver has to classify
+    // (`w3: <code>`, Cloudflare markers): read at most `BODY_HEAD_BYTES`
+    // decoded bytes of it for the completion event, and write no file. A
+    // 2xx body is not touched here; it streams into the file below.
     if !(200..300).contains(&head.status) {
+        let body_head = read_body_head(head.response).await;
+        progress.head.lock().expect("head lock").replace((
+            head.status,
+            head.headers.clone(),
+            head.url.clone(),
+            Some(body_head),
+        ));
         return progress.outcome(
             SinkStatus::HttpError,
             Some(&format!("http status {}", head.status)),
         );
     }
+    progress.head.lock().expect("head lock").replace((
+        head.status,
+        head.headers.clone(),
+        head.url.clone(),
+        None,
+    ));
 
     // The file exists exactly when a byte was written: created at the first
     // chunk, new (`create_new`), so an existing name answers `path_exists`
@@ -629,5 +695,40 @@ mod tests {
         assert_eq!(failure.status, SinkStatus::IoError);
         assert_eq!(std::fs::read(&path).unwrap(), b"ab");
         drop(dir);
+    }
+
+    #[test]
+    fn the_sink_signs_its_hops_with_default_credentials() {
+        let spec = SinkJobSpec {
+            url: Url::parse("https://cdn.example/hls/index.m3u8").unwrap(),
+            document: Some(Url::parse("https://page.example/watch").unwrap()),
+            path: PathBuf::from("/tmp/unused.bin"),
+            timeout: Duration::from_secs(1),
+            max_bytes: None,
+        };
+        let facts = sink_facts(&spec, None, false);
+        assert_eq!(
+            facts.credentials,
+            RequestCredentials::SameOrigin,
+            "credentials default: the signed CDN URL takes no cookie"
+        );
+        assert_eq!(facts.class, WireClass::ScriptFetch);
+        assert_eq!(facts.mode, RequestMode::Cors);
+        assert_eq!(facts.document.as_ref(), spec.document.as_ref());
+        assert!(facts.top_level_document.is_none());
+    }
+
+    #[test]
+    fn only_a_same_origin_hop_takes_cookies() {
+        let document = Url::parse("https://page.example/watch").unwrap();
+        assert!(hop_takes_cookies(
+            Some(&document),
+            &Url::parse("https://page.example/media.m3u8").unwrap()
+        ));
+        assert!(!hop_takes_cookies(
+            Some(&document),
+            &Url::parse("https://cdn.example/media.m3u8").unwrap()
+        ));
+        assert!(!hop_takes_cookies(None, &document));
     }
 }
