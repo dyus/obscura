@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "stealth")]
+use base64::Engine as _;
+#[cfg(feature = "stealth")]
 use futures_util::StreamExt;
+#[cfg(feature = "stealth")]
+use sha1::{Digest, Sha1};
 #[cfg(feature = "stealth")]
 use tokio::sync::RwLock;
 #[cfg(feature = "stealth")]
@@ -30,7 +34,7 @@ use crate::client::{
     RequestMode, BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
-use crate::cookies::{CookieJar, SameSiteContext};
+use crate::cookies::{CookieJar, SameSiteContext, same_site};
 
 /// The wreq half of [`SsrfGuardResolver`]. `validate_url` only inspects the
 /// host *string*, so on its own it lets a public name that resolves inward
@@ -79,6 +83,18 @@ fn tracker_blocking_enabled(value: Option<&str>) -> bool {
 #[cfg(feature = "stealth")]
 fn is_tracker_blocked(url: &Url, block_trackers: bool) -> bool {
     block_trackers && url.host_str().is_some_and(crate::blocklist::is_blocked)
+}
+
+/// The Sec-WebSocket-Accept value a server must answer the handshake key
+/// with (RFC 6455): base64 of SHA-1 over key and the protocol GUID. The
+/// upgrade is only accepted when it matches, exactly what the tungstenite
+/// handshake this dial replaces checked.
+#[cfg(feature = "stealth")]
+fn websocket_accept(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
 #[cfg(feature = "stealth")]
@@ -1127,6 +1143,133 @@ impl StealthHttpClient {
         })
     }
 
+    /// The page's WebSocket handshake as an HTTP/1.1 Upgrade through this
+    /// client, so it leaves with the page's TLS identity, its proxy and its
+    /// cookie jar. The head is the wire profile's WebSocketHandshake class;
+    /// the caller gives the handshake URL, the page document whose origin
+    /// the request carries (its serialization, `null` included, when the
+    /// document has no origin), and the base64 `Sec-WebSocket-Key`. The jar
+    /// cookie rides in the SameSite context of the URL, like on every other
+    /// request. Chromium 159 sends the handshake over HTTP/1.1 even to a
+    /// site that speaks HTTP/2, so the request forces that version; an
+    /// answer that is not a proper upgrade is an error. The returned stream
+    /// feeds tokio-tungstenite's `WebSocketStream::from_raw_socket`.
+    ///
+    /// This fork does not offer `sec-websocket-extensions`: the tungstenite
+    /// in the tree has no permessage-deflate, so advertising it would accept
+    /// an extension no decoder exists for. That is the handshake's one
+    /// accepted deviation from Chromium, and the signature stand excludes
+    /// the header by name for exactly that reason.
+    pub async fn websocket_handshake(
+        &self,
+        url: &Url,
+        document: Option<&Url>,
+        key: &str,
+    ) -> Result<wreq::Upgraded, ObscuraNetError> {
+        if is_tracker_blocked(url, self.block_trackers) {
+            return Err(ObscuraNetError::Blocked(format!(
+                "WebSocket host is a blocked tracker: {url}"
+            )));
+        }
+        // ws and wss travel as http and https on the request line: the
+        // connector is shaped for those schemes and the upgrade comes back
+        // over the same connection, so Host, Origin and the jar lookups see
+        // the same authority either way.
+        let mut request_url = url.clone();
+        let wire_scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            other => {
+                return Err(ObscuraNetError::Network(format!(
+                    "WebSocket scheme '{other}' cannot be dialled through the stealth client"
+                )));
+            }
+        };
+        request_url
+            .set_scheme(wire_scheme)
+            .map_err(|_| ObscuraNetError::Network("WebSocket URL has no valid scheme".to_string()))?;
+        let origin = document
+            .map(|document| document.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string());
+        // The jar's same-site rule compares http against http (and https
+        // against https), so the context rides on the converted URL, not on
+        // the ws spelling.
+        let cookie_context =
+            if document.is_some_and(|document| same_site(document, &request_url)) {
+                SameSiteContext::SameSite
+            } else {
+                SameSiteContext::CrossSite
+            };
+        let headers: HashMap<String, String> = HashMap::from([
+            ("origin".to_string(), origin),
+            ("sec-websocket-key".to_string(), key.to_string()),
+        ]);
+        let facts = WireFacts {
+            class: WireClass::WebSocketHandshake,
+            mode: RequestMode::NoCors,
+            credentials: RequestCredentials::Omit,
+            document: document.cloned(),
+            top_level_document: None,
+            previous_url: None,
+            origin_tainted: false,
+            browser_started: false,
+        };
+        let mut request = self
+            .build_profiled_single(
+                &wreq::Method::GET,
+                &request_url,
+                &headers,
+                &[],
+                Some(cookie_context),
+                &facts,
+            )
+            .await?;
+        *request.version_mut() = Some(wreq::Version::HTTP_11);
+        let _in_flight = InFlightGuard::new(&self.in_flight);
+        let response = self
+            .client()?
+            .execute(request)
+            .await
+            .map_err(|e| request_error(&request_url, &e))?;
+        if response.status().as_u16() != 101 {
+            return Err(ObscuraNetError::Network(format!(
+                "WebSocket handshake failed: unexpected status {}",
+                response.status()
+            )));
+        }
+        let connection_upgrades = response
+            .headers()
+            .get("connection")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+        let upgrades_websocket = response
+            .headers()
+            .get("upgrade")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+        let accept_matches = response
+            .headers()
+            .get("sec-websocket-accept")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == websocket_accept(key));
+        if !connection_upgrades || !upgrades_websocket || !accept_matches {
+            return Err(ObscuraNetError::Network(
+                "WebSocket handshake response is not a websocket upgrade".to_string(),
+            ));
+        }
+        // Stored under the converted URL, like the lookup above: the jar's
+        // secure-context rule knows http and https, not wss, and a `Secure`
+        // or `__Secure-` cookie of the handshake answer must survive it.
+        for val in response.headers().get_all("set-cookie") {
+            if let Ok(s) = val.to_str() {
+                self.cookie_jar.set_cookie(s, &request_url);
+            }
+        }
+        response.upgrade().await.map_err(|e| {
+            ObscuraNetError::Network(format!("WebSocket upgrade failed: {}", error_chain(&e)))
+        })
+    }
+
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
         *self.extra_headers.write().await = headers;
     }
@@ -1214,7 +1357,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        WireFacts, StealthHttpClient, is_tracker_blocked, tracker_blocking_enabled,
+        StealthHttpClient, WireFacts, is_tracker_blocked, tracker_blocking_enabled,
+        websocket_accept,
     };
     use crate::client::{
         ObscuraNetError, RequestCredentials, RequestMode, ResourceRequest, ResourceType,
@@ -2223,6 +2367,109 @@ mod tests {
             "Accept-Language: ".to_string() + LANG,
         ];
         assert_eq!(head_lines(&wire), expected, "cross-site preflight head: {wire}");
+    }
+
+    // The RFC 6455 sample pair pins the accept derivation the upgrade check
+    // uses.
+    #[test]
+    fn websocket_accept_matches_the_rfc_sample() {
+        assert_eq!(
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    /// One raw HTTP/1.1 listener that captures the handshake head, answers
+    /// `101 Switching Protocols` with the accept of the RFC sample key (the
+    /// only key the probe sends), and echoes one text frame unmasked, the
+    /// way a server writes.
+    fn ws_handshake_fixture() -> (url::Url, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = url::Url::parse(&format!("ws://{}/x", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 4096];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = Read::read(&mut socket, &mut bytes).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&bytes[..n]);
+            }
+            Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            ).unwrap();
+            // The client's first frame arrives masked: read it whole so the
+            // echo cannot run ahead of it, then answer one text frame.
+            let mut header = [0u8; 2];
+            Read::read_exact(&mut socket, &mut header).unwrap();
+            let payload_len = (header[1] & 0x7f) as usize;
+            let mut rest = vec![0u8; 4 + payload_len];
+            Read::read_exact(&mut socket, &mut rest).unwrap();
+            Write::write_all(&mut socket, b"\x81\x04pong").unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, server)
+    }
+
+    // The upgrade probe: the handshake leaves through the stealth client with
+    // Chromium 159's HTTP/1.1 head line by line (the golden ws-handshake, the
+    // key masked, the jar cookie between accept-language and
+    // sec-websocket-key), the request line stays HTTP/1.1, the upgrade
+    // completes into a from_raw_socket stream and one text frame comes back.
+    #[tokio::test]
+    async fn websocket_handshake_leaves_with_the_chromium_head_and_upgrades() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // The RFC 6455 sample key; the fixture answers its known accept.
+        const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+        let (url, server) = ws_handshake_fixture();
+        // The page document is an http origin that opens a ws socket on its
+        // own authority; the handshake carries that origin.
+        let document =
+            url::Url::parse(&format!("http://{}/page", url.authority())).unwrap();
+        let jar = Arc::new(CookieJar::new());
+        jar.set_cookie("session=1; Path=/", &url);
+        let client = StealthHttpClient::with_proxy(jar, None, true)
+            .with_user_agent(Some(UA_159.into()));
+
+        let upgraded = client
+            .websocket_handshake(&url, Some(&document), KEY)
+            .await
+            .expect("handshake through the stealth client must upgrade");
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            upgraded,
+            Role::Client,
+            None,
+        )
+        .await;
+        ws.send(Message::Text("ping".into())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .expect("echo arrives")
+            .expect("echo is not an error");
+        assert_eq!(reply, Message::Text("pong".into()));
+
+        let wire = server.join().unwrap();
+        assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "wire: {wire}");
+        let expected = vec![
+            format!("Host: {}", url.authority()),
+            "Connection: Upgrade".to_string(),
+            "Pragma: no-cache".to_string(),
+            "Cache-Control: no-cache".to_string(),
+            format!("User-Agent: {UA_159}"),
+            "Upgrade: websocket".to_string(),
+            format!("Origin: {}", document.origin().ascii_serialization()),
+            "Sec-WebSocket-Version: 13".to_string(),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            format!("Accept-Language: {LANG}"),
+            "Cookie: session=1".to_string(),
+            format!("Sec-WebSocket-Key: {KEY}"),
+        ];
+        assert_eq!(head_lines(&wire), expected, "handshake head: {wire}");
     }
 
 }

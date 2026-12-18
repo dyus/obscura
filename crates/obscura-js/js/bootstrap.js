@@ -23992,7 +23992,7 @@ if (typeof WebSocket === 'undefined') {
 
       const socket = this;
       Promise.resolve()
-        .then(() => ops.op_ws_connect(url))
+        .then(() => ops.op_ws_connect(url, { document_url: _domParse("document_url") || "", frame_id: _realmFrameId }))
         .then((rid) => {
           rid = Number(rid);
           if (!Number.isFinite(rid) || rid < 0) throw new Error('WebSocket resource was not created');

@@ -185,3 +185,29 @@ async fn websocket_private_network_is_blocked_without_opt_in() {
     assert!(errors.iter().any(|error| error.as_str().is_some_and(|text| text.contains("private/internal"))),
         "expected an SSRF error, got {errors:?}");
 }
+
+// The carried dial carries no TLS of its own and the fork keeps one TLS
+// identity for the page (the emulation's), so a page without the stealth
+// client cannot open wss:// at all. A name instead of a loopback address
+// keeps the URL gate out of the way; the refusal comes before any dial.
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_wss_is_refused_without_the_stealth_client() {
+    let mut runtime = private_runtime();
+    let source = r#"(async () => {
+        const ws = new WebSocket("wss://wss.example.test/");
+        const errors = [];
+        let closed = false;
+        ws.onerror = (event) => errors.push(event.message || "error");
+        ws.onclose = (event) => { closed = true; };
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return { readyState: ws.readyState, rid: ws._rid, errors, closed };
+    })()"#;
+    let value = evaluate(&mut runtime, source).await;
+
+    assert_eq!(value["readyState"], json!(3));
+    assert_eq!(value["rid"], json!(-1));
+    assert_eq!(value["closed"], json!(true));
+    let errors = value["errors"].as_array().expect("errors must be an array");
+    assert!(errors.iter().any(|error| error.as_str().is_some_and(|text| text.contains("wss:// needs the page's stealth client"))),
+        "expected the wss refusal, got {errors:?}");
+}
