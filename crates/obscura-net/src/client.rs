@@ -269,6 +269,12 @@ pub struct ResourceRequest {
     pub referrer: Option<Url>,
     pub mode: RequestMode,
     pub credentials: RequestCredentials,
+    /// The top-level document of the page the request belongs to, when the
+    /// caller's frame tree knows it and it differs from the initiator (a
+    /// subresource of a frame whose page lives on another site). The wire
+    /// profile decides `sec-fetch-storage-access` against it; without it the
+    /// initiator stands in.
+    pub top_level_document: Option<Url>,
     /// Hard limit for the decoded response body retained by this request.
     /// Callers can lower it for especially constrained resource consumers.
     pub max_response_bytes: usize,
@@ -287,6 +293,7 @@ impl ResourceRequest {
             referrer: None,
             mode: RequestMode::Navigate,
             credentials: RequestCredentials::Include,
+            top_level_document: None,
             max_response_bytes: 64 * 1024 * 1024,
         }
     }
@@ -316,6 +323,7 @@ impl ResourceRequest {
             referrer: Some(initiator.clone()),
             mode,
             credentials,
+            top_level_document: None,
             max_response_bytes: match resource_type {
                 ResourceType::Stylesheet | ResourceType::Font => 16 * 1024 * 1024,
                 ResourceType::Script | ResourceType::Other => 32 * 1024 * 1024,
@@ -325,6 +333,14 @@ impl ResourceRequest {
                 | ResourceType::Fetch => 64 * 1024 * 1024,
             },
         }
+    }
+
+    /// Name the top-level document of the page this request belongs to, when
+    /// it differs from the initiator and the caller knows it from its frame
+    /// tree. `sec-fetch-storage-access` of the wire profile runs against it.
+    pub fn from_top_level_document(mut self, top_level_document: Option<Url>) -> Self {
+        self.top_level_document = top_level_document;
+        self
     }
 
     /// Fetch profile for JavaScript modules. Unlike classic scripts, module
@@ -338,6 +354,7 @@ impl ResourceRequest {
             referrer: Some(referrer.clone()),
             mode: RequestMode::Cors,
             credentials: RequestCredentials::SameOrigin,
+            top_level_document: None,
             // OBSCURA_FETCH_MAX_BODY_BYTES (the fetch()/XHR override from #581)
             // also raises this cap: a large SPA bundle otherwise dies silently
             // at 32 MiB while fetch() of the same URL succeeds (#849).
@@ -504,20 +521,6 @@ pub(crate) fn response_too_large(url: &Url, limit: usize) -> ObscuraNetError {
     ObscuraNetError::ResponseTooLarge {
         url: url.to_string(),
         limit,
-    }
-}
-
-pub(crate) fn request_fetch_site(request: &ResourceRequest, target: &Url, redirect_tainted: bool) -> &'static str {
-    let Some(initiator) = request.initiator.as_ref() else {
-        return "none";
-    };
-    if !redirect_tainted && initiator.origin() == target.origin() {
-        "same-origin"
-    } else {
-        // A public-suffix-aware `same-site` classification will be added with
-        // the page resource scheduler. Until then, cross-site is the safe
-        // conservative value; it never overstates ambient trust.
-        "cross-site"
     }
 }
 
@@ -1738,14 +1741,21 @@ impl ObscuraHttpClient {
                 url: &current_url,
                 document: request.initiator.as_ref(),
                 method: method.as_str(),
+                // A navigation route given no initiator document was started
+                // by the browser itself (the same rule the stealth transport
+                // applies): only such navigations carry sec-fetch-user ?1.
+                browser_started: request.initiator.is_none(),
+                has_body: body.is_some()
+                    || !matches!(method, Method::GET | Method::HEAD),
                 previous_url: redirects.last(),
                 origin_tainted: redirect_tainted,
                 user_agent: &ua,
                 accept_language: &accept_language,
                 has_cookie: !cookie_header.is_empty(),
                 cross_site_to_top_level_site: request
-                    .initiator
+                    .top_level_document
                     .as_ref()
+                    .or(request.initiator.as_ref())
                     .is_some_and(|source| !same_site(source, &current_url)),
                 caller_headers: &[],
             });
@@ -1790,12 +1800,12 @@ impl ObscuraHttpClient {
                 reqwest::header::ACCEPT,
                 HeaderValue::from_static(request.accept()),
             );
+            // The profile owns sec-fetch-site: none, same-origin, same-site
+            // over the public suffix list and the stricter-of redirect rule.
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_str(
-                    wire_site.as_deref().unwrap_or_else(|| request_fetch_site(&request, &current_url, redirect_tainted)),
-                )
-                .unwrap_or_else(|_| HeaderValue::from_static("none")),
+                HeaderValue::from_str(wire_site.as_deref().unwrap_or("none"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("none")),
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-mode"),
@@ -2333,7 +2343,7 @@ mod resource_cache_tests {
 #[cfg(test)]
 mod ssrf_tests {
     use super::{
-        is_forbidden_ip, merge_response_header, request_fetch_site, request_referrer, validate_url,
+        is_forbidden_ip, merge_response_header, request_referrer, validate_url,
         CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCredentials, RequestMode,
         ResourceRequest, ResourceType, Response, SsrfGuardResolver,
     };
@@ -2634,15 +2644,12 @@ mod ssrf_tests {
     }
 
     #[test]
-    fn subresource_referrer_and_fetch_site_follow_default_browser_policy() {
+    fn subresource_referrer_follows_default_browser_policy() {
         let source = Url::parse("https://user:secret@app.example/path?q=1#frag").unwrap();
-        let request = ResourceRequest::subresource(ResourceType::Image, &source);
         let same_origin = Url::parse("https://app.example/image.png").unwrap();
         let cross_origin = Url::parse("https://cdn.example/image.png").unwrap();
         let downgrade = Url::parse("http://cdn.example/image.png").unwrap();
 
-        assert_eq!(request_fetch_site(&request, &same_origin, false), "same-origin");
-        assert_eq!(request_fetch_site(&request, &cross_origin, false), "cross-site");
         assert_eq!(
             request_referrer(Some(&source), &same_origin).as_deref(),
             Some("https://app.example/path?q=1")
@@ -2750,7 +2757,16 @@ mod ssrf_tests {
                 .fetch_resource_with_callbacks(&target, request, None).await.unwrap()
         };
         server.await.unwrap();
-        assert_eq!(response.content_type(), Some("image/png"));
+        // The stealth transport advertises Chromium's image accept (the
+        // measured subresource-image row: jxl, avif, webp, apng, svg+xml,
+        // image/*), so an origin that prefers AVIF serves AVIF. The plain
+        // transport keeps the upstream accept, which names only formats the
+        // renderer decodes, and settles for PNG.
+        if stealth {
+            assert_eq!(response.content_type(), Some("image/avif"));
+        } else {
+            assert_eq!(response.content_type(), Some("image/png"));
+        }
     }
 
     #[tokio::test]
@@ -2796,7 +2812,10 @@ mod ssrf_tests {
         assert!(headers.contains("sec-fetch-mode: navigate\r\n"));
         assert!(headers.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
         assert!(headers.contains(&format!("referer: {}/source?keep=1\r\n", source.origin().ascii_serialization())));
-        assert!(headers.contains("cookie: confirm=fixture\r\n"));
+        // The profiled head puts Cookie last on HTTP/1.1 (the measured
+        // navigation and subresource rows), so its line break is the one the
+        // body separator consumes and the needle carries no line break.
+        assert!(headers.contains("cookie: confirm=fixture"));
         assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
         assert_eq!(body, "confirm=a%2Bb&same=first&same=second");
         form_navigation_probe(stealth, &target, None, "GET", None, jar).await;
@@ -2850,13 +2869,9 @@ mod ssrf_tests {
             Some(b"field=unchanged".to_vec()), Arc::new(CookieJar::new())).await;
         let first = other_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(first.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
-        // The plain transport classifies same host on another port as
-        // same-site (the profile's public-suffix rule, what Chromium sends);
-        // the old request_fetch_site had no same-site and sent cross-site
-        // here. The stealth transport is still on the legacy classification
-        // until its navigation class moves onto the profile.
-        let expected = if stealth { "cross-site" } else { "same-site" };
-        assert!(first.contains(&format!("sec-fetch-site: {expected}\r\n")), "{first}");
+        // Both transports classify same host on another port as same-site
+        // (the profile's public-suffix rule, what Chromium sends).
+        assert!(first.contains("sec-fetch-site: same-site\r\n"), "{first}");
         assert!(first.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
         let returned = final_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(returned.starts_with("post "));
@@ -2864,12 +2879,8 @@ mod ssrf_tests {
         // The redirect rule: the site of a redirected hop is the stricter of
         // document -> url (same-origin) and previous -> url (the same-host
         // redirector on another port, same-site), so the return hop reports
-        // same-site on the plain transport. The stealth transport is still on
-        // the legacy redirect classification (cross-site after a
-        // cross-origin redirect) until its navigation class moves onto the
-        // profile.
-        let returned_expected = if stealth { "cross-site" } else { "same-site" };
-        assert!(returned.contains(&format!("sec-fetch-site: {returned_expected}\r\n")), "{returned}");
+        // same-site on both transports.
+        assert!(returned.contains("sec-fetch-site: same-site\r\n"), "{returned}");
         assert!(returned.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
         assert!(!returned.contains("private=1"));
         assert!(returned.ends_with("\r\n\r\nfield=unchanged"));
@@ -3113,9 +3124,8 @@ mod ssrf_tests {
             ok_response("Access-Control-Allow-Origin: http://127.0.0.1:1\r\n", "ok"),
             ok_response("Access-Control-Allow-Origin: https://other.example\r\n", "ok"),
         ]).await;
-        // Same host, other port: same-site per the profile's rule (the old
-        // request_fetch_site had no same-site and sent cross-site), not
-        // same-origin because the origins differ.
+        // Same host, other port: same-site per the profile's public-suffix
+        // rule, not same-origin because the origins differ.
         let initiator = Url::parse("http://127.0.0.1:1/page?k=navigate-top").unwrap();
         let client = ObscuraHttpClient::with_full_options(
             Arc::new(CookieJar::new()),

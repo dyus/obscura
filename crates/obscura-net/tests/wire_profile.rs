@@ -43,6 +43,11 @@ fn profile<'a>(
         url,
         document,
         method,
+        // The tests below describe a browser-started navigation unless a
+        // test states otherwise: the driver's navigations are the ones the
+        // stand compares.
+        browser_started: class == WireClass::TopLevelNavigation,
+        has_body: false,
         previous_url,
         origin_tainted,
         user_agent,
@@ -284,34 +289,6 @@ fn first_top_level_navigation_sends_none_site_and_the_measured_order() {
     assert_eq!(p.value("referer"), None);
     // The top-level navigation never carries the storage-access header.
     assert!(!has(&p.order, "sec-fetch-storage-access"));
-}
-
-#[test]
-fn top_level_navigation_from_a_document_keeps_sec_fetch_user_and_adds_the_referer() {
-    let document: Url = "https://referrer.example.com/from".parse().unwrap();
-    let target: Url = "https://referrer.example.com/to".parse().unwrap();
-    let p = profile(
-        WireClass::TopLevelNavigation,
-        RequestMode::Navigate,
-        RequestCredentials::Include,
-        &target,
-        Some(&document),
-        "GET",
-        None,
-        false,
-        UA_159,
-        LANG,
-        false,
-        false,
-        &[],
-    );
-    assert_eq!(p.value("sec-fetch-user"), Some("?1"));
-    assert_eq!(p.value("sec-fetch-site"), Some("same-origin"));
-    // strict-origin-when-cross-origin for same-origin: the full document URL.
-    assert_eq!(
-        p.value("referer"),
-        Some("https://referrer.example.com/from")
-    );
 }
 
 #[test]
@@ -1262,13 +1239,13 @@ fn subresource_accept_dest_and_priority_follow_the_destination() {
             WireDestination::Script,
             "https://media.example-cdn.com/app.js",
             "*/*",
-            "u=2",
+            "u=1",
         ),
         (
             WireDestination::Style,
             "https://media.example-cdn.com/app.css",
             "text/css,*/*;q=0.1",
-            "u=2",
+            "u=0",
         ),
         (
             WireDestination::Image,
@@ -1525,4 +1502,242 @@ fn a_same_origin_post_carries_the_document_origin() {
     assert_eq!(p.order[position + 1], "sec-fetch-site");
     // The origin rule does not open the storage-access header.
     assert!(!has(&p.order, "sec-fetch-storage-access"));
+}
+
+// sec-fetch-user belongs to the navigation the browser started. A navigation
+// the page's script started without a user gesture carries none (measured on
+// Chromium 159, HTTP/1.1: an iframe whose script sets location.href sends the
+// navigation set without Sec-Fetch-User, with the frame document as referer);
+// a top-level script navigation is the same class minus the user header.
+#[test]
+fn a_script_started_top_level_navigation_carries_no_sec_fetch_user() {
+    let document: Url = "http://127.0.0.1:8080/page?k=navigate-top".parse().unwrap();
+    let target: Url = "http://127.0.0.1:8080/next".parse().unwrap();
+    let p = wire_profile(&WireRequest {
+        class: WireClass::TopLevelNavigation,
+        mode: RequestMode::Navigate,
+        credentials: RequestCredentials::Include,
+        url: &target,
+        document: Some(&document),
+        method: "GET",
+        browser_started: false,
+        has_body: false,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent: UA_159,
+        accept_language: LANG,
+        has_cookie: false,
+        cross_site_to_top_level_site: false,
+        caller_headers: &[],
+    });
+    assert!(!has_ci(&p.order, "sec-fetch-user"));
+    assert_eq!(p.value("sec-fetch-user"), None);
+    assert_eq!(p.value("sec-fetch-site"), Some("same-origin"));
+    assert_eq!(p.value("sec-fetch-mode"), Some("navigate"));
+    assert_eq!(p.value("sec-fetch-dest"), Some("document"));
+    assert_eq!(
+        p.value("referer"),
+        Some("http://127.0.0.1:8080/page?k=navigate-top")
+    );
+}
+
+// An iframe navigation is the page's work even when a flag says
+// browser-started: the User slot only exists in the top-level tables.
+#[test]
+fn an_iframe_navigation_never_carries_sec_fetch_user() {
+    let document: Url = "http://127.0.0.1:8080/page".parse().unwrap();
+    let target: Url = "http://127.0.0.1:8080/frame".parse().unwrap();
+    let p = wire_profile(&WireRequest {
+        class: WireClass::IframeNavigation,
+        mode: RequestMode::Navigate,
+        credentials: RequestCredentials::Include,
+        url: &target,
+        document: Some(&document),
+        method: "GET",
+        browser_started: true,
+        has_body: false,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent: UA_159,
+        accept_language: LANG,
+        has_cookie: false,
+        cross_site_to_top_level_site: false,
+        caller_headers: &[],
+    });
+    assert!(!has_ci(&p.order, "sec-fetch-user"));
+    assert_eq!(p.value("sec-fetch-dest"), Some("iframe"));
+    assert_eq!(p.value("sec-fetch-site"), Some("same-origin"));
+}
+
+// The content-length slot: third on HTTP/1.1, right after Connection
+// (measured on a fetch POST, an XHR POST and a form POST navigation), first
+// on HTTP/2 after the pseudo-headers (measured on a fetch POST).
+// Without a body the slot is not on the wire at all, and the profile owns no
+// value for it: the HTTP stack writes the length of the body it has.
+#[test]
+fn the_content_length_slot_sits_after_connection_on_http1_and_first_on_http2() {
+    let document: Url = "http://127.0.0.1:8080/page".parse().unwrap();
+    let target: Url = "http://127.0.0.1:8080/api/user".parse().unwrap();
+    let request = |has_body| {
+        wire_profile(&WireRequest {
+            class: WireClass::ScriptFetch,
+            mode: RequestMode::Cors,
+            credentials: RequestCredentials::SameOrigin,
+            url: &target,
+            document: Some(&document),
+            method: "POST",
+            browser_started: false,
+            has_body,
+            previous_url: None,
+            origin_tainted: false,
+            user_agent: UA_159,
+            accept_language: LANG,
+            has_cookie: false,
+            cross_site_to_top_level_site: false,
+            caller_headers: &[],
+        })
+    };
+    let with_body = request(true);
+    assert_eq!(with_body.order_h1[0], "Host");
+    assert_eq!(with_body.order_h1[1], "Connection");
+    assert_eq!(with_body.order_h1[2], "Content-Length");
+    assert_eq!(with_body.order_h1[3], "sec-ch-ua-platform");
+    assert_eq!(with_body.order[0], "content-length");
+    assert_eq!(with_body.order[1], "sec-ch-ua-platform");
+    assert_eq!(with_body.value("content-length"), None);
+
+    let without_body = request(false);
+    assert!(!has_ci(&without_body.order, "content-length"));
+    assert!(!has_ci(&without_body.order_h1, "content-length"));
+}
+
+// Measured on Chromium 159: a same-origin fetch POST with a string body
+// carries content-type after sec-ch-ua, before sec-ch-ua-mobile, on HTTP/1.1
+// and on HTTP/2 alike. It is the one caller header with a slot of its own:
+// it never rides the caller anchor, wherever the caller sorted it.
+#[test]
+fn a_caller_content_type_has_its_own_slot_after_sec_ch_ua() {
+    let document: Url = CHATURBATE.parse().unwrap();
+    let target: Url = "https://chaturbate.com/api/post".parse().unwrap();
+    let p = wire_profile(&WireRequest {
+        class: WireClass::ScriptFetch,
+        mode: RequestMode::Cors,
+        credentials: RequestCredentials::SameOrigin,
+        url: &target,
+        document: Some(&document),
+        method: "POST",
+        browser_started: false,
+        has_body: true,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent: UA_159,
+        accept_language: LANG,
+        has_cookie: false,
+        cross_site_to_top_level_site: false,
+        caller_headers: &["content-type", "x-requested-with"],
+    });
+    assert_eq!(
+        p.order,
+        vec![
+            "content-length",
+            "sec-ch-ua-platform",
+            "x-requested-with",
+            "user-agent",
+            "sec-ch-ua",
+            "content-type",
+            "sec-ch-ua-mobile",
+            "accept",
+            "origin",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "referer",
+            "accept-encoding",
+            "accept-language",
+            "priority",
+        ]
+    );
+    assert_eq!(
+        p.order_h1,
+        vec![
+            "Host",
+            "Connection",
+            "Content-Length",
+            "sec-ch-ua-platform",
+            "x-requested-with",
+            "User-Agent",
+            "sec-ch-ua",
+            "Content-Type",
+            "sec-ch-ua-mobile",
+            "Accept",
+            "Origin",
+            "Sec-Fetch-Site",
+            "Sec-Fetch-Mode",
+            "Sec-Fetch-Dest",
+            "Referer",
+            "Accept-Encoding",
+            "Accept-Language",
+        ]
+    );
+    // The value is the caller's; the profile owns the slot only.
+    assert_eq!(p.value("content-type"), None);
+}
+
+// The measured head of a form POST navigation started by a frame's script
+// (Chromium 159, HTTP/1.1, no user gesture): content-length third, Origin
+// between user-agent and accept (not after accept as on a fetch), no
+// sec-fetch-user, the frame document as referer, content-type after
+// upgrade-insecure-requests. The same head also carried cache-control:
+// no-cache after content-length; that one is not the profile's.
+#[test]
+fn a_form_post_navigation_carries_the_origin_between_user_agent_and_accept() {
+    let document: Url = "http://127.0.0.1:8080/frame?k=form".parse().unwrap();
+    let target: Url = "http://127.0.0.1:8080/land?k=js-form".parse().unwrap();
+    let p = wire_profile(&WireRequest {
+        class: WireClass::IframeNavigation,
+        mode: RequestMode::Navigate,
+        credentials: RequestCredentials::Include,
+        url: &target,
+        document: Some(&document),
+        method: "POST",
+        browser_started: false,
+        has_body: true,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent: UA_159,
+        accept_language: LANG,
+        has_cookie: false,
+        cross_site_to_top_level_site: false,
+        caller_headers: &["content-type"],
+    });
+    assert_eq!(
+        p.order_h1,
+        vec![
+            "Host",
+            "Connection",
+            "Content-Length",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "Upgrade-Insecure-Requests",
+            "Content-Type",
+            "User-Agent",
+            "Origin",
+            "Accept",
+            "Sec-Fetch-Site",
+            "Sec-Fetch-Mode",
+            "Sec-Fetch-Dest",
+            "Referer",
+            "Accept-Encoding",
+            "Accept-Language",
+        ]
+    );
+    assert_eq!(p.value("origin"), Some("http://127.0.0.1:8080"));
+    assert_eq!(p.value("sec-fetch-dest"), Some("iframe"));
+    assert_eq!(p.value("sec-fetch-site"), Some("same-origin"));
+    assert!(!has_ci(&p.order, "sec-fetch-user"));
+    assert_eq!(
+        p.value("referer"),
+        Some("http://127.0.0.1:8080/frame?k=form")
+    );
 }

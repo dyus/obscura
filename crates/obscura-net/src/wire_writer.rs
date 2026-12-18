@@ -19,6 +19,9 @@ use crate::wire_profile::h1_header_name;
 /// Emits the request head in the profile's order. Owns both protocol views;
 /// the values themselves live in the request's header map, which the sender
 /// filled from `profile.values`, the caller headers and the jar cookie.
+/// Cloneable so a sender that follows redirects can finalize a retry build
+/// of the same hop with the same writer.
+#[derive(Clone)]
 pub(crate) struct WireHeaderWriter {
     /// The HTTP/1.1 head: `Host`, `Connection` first, then the class order in
     /// the measured letter case, caller names in the caller's spelling, no
