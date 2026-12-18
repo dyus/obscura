@@ -141,6 +141,17 @@ pub struct CdpContext {
     /// process-wide lock, so connections run in parallel (measured ~2x at
     /// concurrency 2, ~3x at 4) instead of serializing all V8 on one mutex.
     pub v8_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The connection's reply sender, set once by the server when the
+    /// WebSocket is accepted. Background jobs (the disk sink) clone it and
+    /// push their events themselves: events parked in `pending_events` are
+    /// only forwarded after a command or a page tick, so one parked there
+    /// would never leave a quiet connection.
+    pub connection_reply_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Live sink jobs of this connection. The table is what
+    /// `Recu.fetchToDiskCancel` searches and what the processor drains when
+    /// the connection goes away.
+    #[cfg(feature = "stealth")]
+    pub sink_jobs: Arc<domains::recu::SinkJobs>,
 }
 
 impl CdpContext {
@@ -227,6 +238,9 @@ impl CdpContext {
             page_isolated_worlds: HashMap::new(),
             io_streams: crate::domains::io::IoStreamStore::default(),
             v8_lock: Arc::new(tokio::sync::Mutex::new(())),
+            connection_reply_tx: None,
+            #[cfg(feature = "stealth")]
+            sink_jobs: Arc::new(domains::recu::SinkJobs::default()),
         }
     }
 
@@ -757,6 +771,13 @@ mod context_ownership_tests {
 /// the session's page — so calling it does not by itself require the lock;
 /// only a handler that actually runs JS does.)
 fn is_v8_free_method(method: &str) -> bool {
+    // The Recu domain never touches V8: fetchToDisk resolves the
+    // session's page and hands the work to a net-layer task,
+    // fetchToDiskCancel only flips a cancellation watch.
+    #[cfg(feature = "stealth")]
+    if matches!(method, "Recu.fetchToDisk" | "Recu.fetchToDiskCancel") {
+        return true;
+    }
     matches!(
         method,
         "Target.getTargets"
@@ -944,6 +965,8 @@ pub(crate) async fn dispatch_with_deferred(
         "Emulation" => domains::emulation::handle(method, &req.params, ctx, &req.session_id).await,
         "Storage" => domains::storage::handle(method, &req.params, ctx, &req.session_id).await,
         "LP" => domains::lp::handle(method, &req.params, ctx, &req.session_id).await,
+        #[cfg(feature = "stealth")]
+        "Recu" => domains::recu::handle(method, &req.params, ctx, &req.session_id).await,
         "Accessibility" => {
             domains::accessibility::handle(method, &req.params, ctx, &req.session_id).await
         }

@@ -491,6 +491,11 @@ pub async fn start_with_serve_options_and_platform(
     // afterwards, so a publication error can still terminate startup cleanly.
     drop(obscura_js::runtime::ObscuraJsRuntime::new());
     cap_malloc_arenas();
+    // The sink root is canonicalized once, at startup: a root that is missing
+    // or unwritable is warned about here, the process keeps serving, and every
+    // Recu.fetchToDisk answers sink_unavailable.
+    #[cfg(feature = "stealth")]
+    obscura_net::disk_sink::init_root();
     let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // This context is a configuration and persistence template. Every connection
@@ -1519,6 +1524,9 @@ async fn cdp_processor(
         match msg {
             ServerMessage::NewConnection { reply_tx } => {
                 connection_reply_tx = Some(reply_tx.clone());
+                // Background jobs (the disk sink) clone this and push their
+                // events directly; see CdpContext::connection_reply_tx.
+                ctx.connection_reply_tx = Some(reply_tx.clone());
                 let _ = reply_tx.send(
                     json!({"__init": true})
                         .to_string(),
@@ -1599,6 +1607,13 @@ async fn cdp_processor(
         runtime_pump_error_streak = 0;
 
     }
+
+    // The connection is gone: no driver waits for its sink jobs anymore, and
+    // a job that outlived the connection would keep writing into a directory
+    // the driver may already have deleted. Each cancelled job stops at its
+    // next await point and sends no event (the sender's channel is closed).
+    #[cfg(feature = "stealth")]
+    ctx.sink_jobs.cancel_all();
 
     // The connection thread merges this context's cookie delta into the
     // persistence template after the processor stops.

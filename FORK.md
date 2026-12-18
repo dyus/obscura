@@ -176,8 +176,13 @@ What the binary gives the driver, and how the driver calls it.
   `OBSCURA_SINK_DIR` is not set; `sink_unavailable` when the root does not
   exist or is not writable; `invalid_path` when the path is relative, its
   directory is missing, or it lies outside the root; `bad_params` when `url`,
-  `path` or `timeoutMs` is missing or cannot be parsed, or `sessionId` is
-  missing or unknown.
+  `path` or `timeoutMs` is missing or cannot be parsed, when `sessionId` is
+  missing or unknown, and when the session's page has no stealth client (a
+  process started without `--stealth`, or a build without the feature), since
+  the job has no transport to send with. The prefix `internal:` answers a
+  caller the method could not serve for a reason of the process itself: no
+  CDP connection to deliver the event on, or a path check that did not
+  finish; no connection of `obscura serve` meets the first.
 - **`timeoutMs` is required:** it is the job's total deadline, enforced by the
   job itself. `maxBytes` is optional.
 - **Event `Recu.fetchToDiskDone`** arrives on the same connection exactly once
@@ -189,17 +194,22 @@ What the binary gives the driver, and how the driver calls it.
 - **`Recu.fetchToDiskCancel {job}`** answers `{ "cancelled": true|false }`:
   false when the job is unknown, has finished, or belongs to another
   connection; a repeated call is harmless. Without `job` the method fails with
-  `bad_params`.
+  `bad_params`. A cancel that lands as the job finishes can answer true and
+  still be followed by the `Recu.fetchToDiskDone` event: the event is what
+  counts, once.
 - **The request** follows redirects like `fetch()` (`redirect: follow`, up to
   20 hops, every hop signed); running out of hops ends in `network_error` with
-  no file. The size limit is `OBSCURA_FETCH_MAX_BODY_BYTES` (upstream's) unless
-  `maxBytes` is lower, counted in bytes written. The number of parallel jobs is
-  not limited here; the driver limits it.
+  no file. The size limit is `OBSCURA_FETCH_MAX_BODY_BYTES` (upstream's) and a
+  job's `maxBytes` replaces it, counted in bytes written. The number of parallel
+  jobs is not limited here; the driver limits it.
 - **Not part of the contract:** the page cannot reach the sink (it is a CDP
   method, not a JS API); `Fetch` interception neither sees nor pauses a job;
   there is no push channel besides CDP events, so the JS gateway stays for
   small bodies (playlists) with its limits; no `fsync` is done, a finished file
-  has the durability of any closed file.
+  has the durability of any closed file; the file is written from a blocking
+  task of its own, and the event follows the close, so a sink directory whose
+  writes stall (not local disk) delays the event of that job until the write
+  returns; the connection that started the job is not held.
 
 | `status` | When | File |
 |---|---|---|
@@ -209,7 +219,7 @@ What the binary gives the driver, and how the driver calls it.
 | `timeout` | `timeoutMs` ran out | none before the first byte; a partial file stays after it |
 | `cancelled` | `Recu.fetchToDiskCancel` | none before the first byte; a partial file stays after it |
 | `too_large` | more than `maxBytes` was written | a partial file stays |
-| `io_error` | the file could not be created or written | a partial file stays if it was created |
+| `io_error` | the file could not be created or written | a partial file stays when a byte was written before the failure; none when the first write failed |
 | `path_exists` | a file of that name exists when the file is created | none |
 
 Two rules cover the file for the driver: it exists exactly when `bytesWritten`
