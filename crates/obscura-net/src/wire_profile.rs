@@ -28,7 +28,9 @@ use std::borrow::Cow;
 
 use url::Url;
 
-use crate::client::{chrome_client_hints, request_referrer, RequestCredentials, RequestMode};
+use crate::client::{
+    chrome_client_hints, request_referrer, RequestCredentials, RequestMode, ResourceType,
+};
 use crate::cookies::same_site;
 use crate::stealth_platform::StealthPlatform;
 
@@ -63,6 +65,20 @@ pub enum WireDestination {
     Style,
     Image,
     Font,
+}
+
+/// The wire class of a fetch resource type: one mapping for every transport,
+/// so the plain and the stealth sender and the scripted fetch route never
+/// disagree on a request's class.
+pub fn wire_class_of(resource_type: ResourceType) -> WireClass {
+    match resource_type {
+        ResourceType::Document => WireClass::TopLevelNavigation,
+        ResourceType::Font => WireClass::Subresource(WireDestination::Font),
+        ResourceType::Script => WireClass::Subresource(WireDestination::Script),
+        ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
+        ResourceType::Image => WireClass::Subresource(WireDestination::Image),
+        ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
+    }
 }
 
 /// The facts of one request. The senders fill it from their `ResourceRequest`

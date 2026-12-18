@@ -16,7 +16,8 @@ pub mod wire_writer;
 pub mod wreq_client;
 
 pub use client::{
-    env_allows_private_network, fetch_max_body_bytes_override, is_forbidden_ip, reqwest_proxy,
+    env_allows_private_network, fetch_max_body_bytes_override, is_forbidden_ip,
+    redirect_taints_origin, reqwest_proxy,
     validate_proxy_url, CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback,
     RequestCredentials, RequestInfo, RequestMode, ResourceRequest, ResourceType, Response,
     ResponseCallback, SsrfGuardResolver,
@@ -32,8 +33,8 @@ pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
 pub use stealth_platform::StealthPlatform;
 pub use wire_profile::{
-    cross_site_to_top_level, h1_header_name, wire_profile, WireClass, WireDestination, WireProfile,
-    WireRequest,
+    cross_site_to_top_level, h1_header_name, wire_class_of, wire_profile, WireClass,
+    WireDestination, WireProfile, WireRequest,
 };
 #[cfg(feature = "stealth")]
 pub use disk_sink::{
