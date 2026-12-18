@@ -126,8 +126,9 @@ The binary that goes through the stand is built the way a release is (below).
   own rules, a GitHub tag, an archive version or `<package>-dev+<sha>`, none
   of which carries the marker). The `--match 'v*'` keeps the fork's own
   release tag from shadowing the upstream tag on a release commit. The driver
-  recognizes a fork build by `+fork.` in `obscura --version` and pins the
-  version together with the archive's `SHA256SUMS`.
+  recognizes a fork build by `+fork.` in the output of `obscura --version`;
+  pinning an expected version together with the archive's `SHA256SUMS` is
+  deferred by decision, not implemented.
 - `scripts/fork/build-local.sh [--jobs N] [--output DIR]` builds and
   packages on the owner's desktop. It computes the version on the host, builds
   the builder image `obscura-fork-builder:local` when it is missing
@@ -175,8 +176,10 @@ The binary that goes through the stand is built the way a release is (below).
    workflows stay disabled there), let the fork's workflow build the artifact,
    and run the stand on the artifact.
 4. Tag `fork/<version>` and push it: the workflow's release job publishes
-   the prerelease with `SHA256SUMS`, and the pinned version and checksum in
-   the driver are updated from it.
+   the prerelease with the archive and `SHA256SUMS`. The driver does not pin
+   version or checksum yet; it recognizes the build by `+fork.` in
+   `obscura --version` alone (pinned version and checksum are deferred by
+   decision, not implemented).
 
 ## Upstream workflows
 
@@ -195,10 +198,10 @@ What the binary gives the driver, and how the driver calls it.
 |---|---|---|
 | Signatures of script fetch and XHR, preflight, navigation, subresources equal Chromium's | nothing: transparent to the JS gateway over `Runtime.evaluate` and to the page | the signature stand is the proof |
 | Preflight in the stealth build goes through the stealth client | nothing | the same TLS and `OBSCURA_PROXY` as the rest of the page |
-| A response body written to disk | CDP method `Recu.fetchToDisk`, event `Recu.fetchToDiskDone`, cancel `Recu.fetchToDiskCancel` | env `OBSCURA_SINK_DIR`; in a container the directory is mounted at the same path |
+| A response body written to disk | CDP method `Recu.fetchToDisk`, event `Recu.fetchToDiskDone`, cancel `Recu.fetchToDiskCancel` | every CDN request of the driver is one sink job, playlist or media part; env `OBSCURA_SINK_DIR`; in a container the directory is mounted at the same path |
 | `WebSocket` of the page | nothing: `WebSocket` works from the page's scripts | the handshake goes through the stealth client |
 | Body cache of the page | env `OBSCURA_NETWORK_BODY_BUFFER_ENTRIES`, `OBSCURA_NETWORK_BODY_BUFFER_BYTES` (upstream's) | bodies written by the sink never enter the cache |
-| Build identity | `obscura --version` prints `obscura <version>`; the archive comes with `SHA256SUMS` | the driver keeps the expected version and checksum |
+| Build identity | `obscura --version` prints `obscura <version>`; the archive comes with `SHA256SUMS` | the driver recognizes a fork build by `+fork.` in the output; keeping an expected version and checksum is deferred by decision, not implemented |
 
 ### `Recu.fetchToDisk`
 
@@ -230,9 +233,11 @@ What the binary gives the driver, and how the driver calls it.
 - **Event `Recu.fetchToDiskDone`** arrives on the same connection exactly once
   and carries the page's `sessionId`. Always present: `job`, `sessionId`,
   `status`, `path`, `bytesWritten`. Present when a response was received:
-  `httpStatus`, `headers`, `finalUrl`. Present when the status is not `done`:
-  `error`. The file is closed before the event; for `done` its size equals
-  `bytesWritten`.
+  `httpStatus`, `headers`, `finalUrl`. Present when the status is `http_error`:
+  `bodyHead`, up to 4096 bytes of the (decoded) refused body as a JSON string,
+  invalid UTF-8 replaced — the short text (`w3: <code>`, Cloudflare markers)
+  the driver classifies. Present when the status is not `done`: `error`. The
+  file is closed before the event; for `done` its size equals `bytesWritten`.
 - **`Recu.fetchToDiskCancel {job}`** answers `{ "cancelled": true|false }`:
   false when the job is unknown, has finished, or belongs to another
   connection; a repeated call is harmless. Without `job` the method fails with
@@ -241,14 +246,32 @@ What the binary gives the driver, and how the driver calls it.
   counts, once.
 - **The request** follows redirects like `fetch()` (`redirect: follow`, up to
   20 hops, every hop signed); running out of hops ends in `network_error` with
-  no file. The size limit is `OBSCURA_FETCH_MAX_BODY_BYTES` (upstream's) and a
+  no file. Credentials are fetch's `default`: the page jar's cookies travel
+  only to a URL of the page document's own origin, a cross-site answer stores
+  none, and `sec-fetch-storage-access` stays off (the browser sends it on
+  credentials-include script fetches only). The player's signed CDN URLs need
+  no cookie; the capture of the real player shows its media requests carry
+  none. The size limit is `OBSCURA_FETCH_MAX_BODY_BYTES` (upstream's) and a
   job's `maxBytes` replaces it, counted in bytes written. The number of parallel
   jobs is not limited here; the driver limits it.
+- **The `headers` of the event describe the bytes the event carries** (the
+  file for `done`, `bodyHead` for `http_error`). The stream the sink reads is
+  the decoded body, and the client takes the two content headers with it:
+  wreq `6.0.0-rc.29` builds every client with tower-http's decompression
+  layer (`wreq-6.0.0-rc.29/src/client.rs:599-606`), which decodes
+  `content-encoding: gzip|br|zstd|deflate` (all four features enabled by
+  `crates/obscura-net/Cargo.toml`) and, exactly when it decodes, removes
+  `content-encoding` and `content-length` from the response headers
+  (`tower-http-0.6.11/src/decompression/future.rs:40` and `:70-71`); any
+  other content-encoding is stored as received, headers intact. The sink
+  reports the client's headers unchanged: no stripping of its own.
 - **Not part of the contract:** the page cannot reach the sink (it is a CDP
   method, not a JS API); `Fetch` interception neither sees nor pauses a job;
-  there is no push channel besides CDP events, so the JS gateway stays for
-  small bodies (playlists) with its limits; no `fsync` is done, a finished file
-  has the durability of any closed file; the file is written from a blocking
+  there is no push channel besides CDP events. Every CDN request of the
+  driver is one sink job, playlist or media part; the page's JS is used only
+  for the driver's fallback `chatvideocontext` ask. No `fsync` is done, a
+  finished file has the durability of any closed file; the file is written
+  from a blocking
   task of its own, and the event follows the close, so a sink directory whose
   writes stall (not local disk) delays the event of that job until the write
   returns; the connection that started the job is not held.
@@ -256,7 +279,7 @@ What the binary gives the driver, and how the driver calls it.
 | `status` | When | File |
 |---|---|---|
 | `done` | the body was read and written whole | closed and complete, size equal to `bytesWritten`; an empty body leaves no file |
-| `http_error` | the response status is outside 2xx | none |
+| `http_error` | the response status is outside 2xx | none; the event's `bodyHead` carries up to 4096 bytes of the refused body |
 | `network_error` | a connection, TLS, proxy or redirect-limit failure, before the first byte or in the middle of the body | none before the first byte; a partial file stays after it |
 | `timeout` | `timeoutMs` ran out | none before the first byte; a partial file stays after it |
 | `cancelled` | `Recu.fetchToDiskCancel` | none before the first byte; a partial file stays after it |
