@@ -788,7 +788,20 @@ fn sec_fetch_site(request: &WireRequest<'_>) -> &'static str {
     }
 }
 
-/// The site relation of two URLs, the classification sec-fetch-site reports.
+/// Whether `url` is cross-site to the top-level site of the page a request
+/// belongs to, the fact `sec-fetch-storage-access` is decided against. The
+/// top-level document is the one the sender knows from its frame tree;
+/// without one the document the request belongs to stands in.
+pub fn cross_site_to_top_level(
+    top_level_document: Option<&Url>,
+    document: Option<&Url>,
+    url: &Url,
+) -> bool {
+    top_level_document
+        .or(document)
+        .is_some_and(|top| !same_site(top, url))
+}
+
 fn site_between(from: &Url, to: &Url) -> &'static str {
     if from.origin() == to.origin() {
         "same-origin"
