@@ -57,7 +57,8 @@ One commit per change, in this order:
 | 7 | `cdp: Recu.fetchToDisk writes a response body to a file` | `obscura-cdp/src/domains/recu.rs`, `obscura-net/src/disk_sink.rs` |
 | 8 | `fix(js): implement page WebSocket transport` | `crates/obscura-js/js/bootstrap.js`, `crates/obscura-js/src/ops.rs`, `crates/obscura-js/tests/websocket.rs`, `crates/obscura-js/Cargo.toml`, workspace `Cargo.toml` (carried from upstream PR #1896) |
 | 9 | `net: the WebSocket handshake goes through the page's identity` | `crates/obscura-net/src/wreq_client.rs` (the dial and its wire test), `crates/obscura-js/src/ops.rs`, `crates/obscura-net/Cargo.toml`, workspace `Cargo.toml` and `Cargo.lock` (the tungstenite TLS feature off again) |
-| 10 | `chore: fork build, version and CI` | `scripts/fork/`, `.github/workflows/fork.yml` |
+| 10 | `chore: fork build, version and workflow` | `scripts/fork/`, `.github/workflows/fork.yml` |
+| 11 | `net: one function for each rule the senders repeated` | `crates/obscura-net/src/wire_profile.rs` (`wire_class_of`), `client.rs` (`redirect_taints_origin`), `cookies.rs` (`same_site_context_for`), `wreq_client.rs`, `crates/obscura-js/src/ops.rs`, `crates/obscura-net/src/disk_sink.rs` |
 
 The commits are additive: one new module and thin changes at the call sites, so
 a conflict after a rebase is resolved by calling the new API, never by merging
@@ -77,17 +78,22 @@ with `cargo nextest` only, no bulk `cargo fmt`, commits in the
 Files this series adds are `rustfmt --edition 2021` clean on their own; the
 tree around them is not, which is why nothing formats more than the new files.
 
-- **Every commit:** the tests of the crates it touches pass, and the tests of
-  this series pass: `cargo nextest run --release -p obscura-net --features
-  stealth`, `-p obscura-cdp --features stealth`, `-p obscura-js --features
-  stealth,render`. `OBSCURA_ALLOW_PRIVATE_NETWORK` stays unset: upstream's
+- **Every commit:** builds and passes in both configurations. Build: `cargo
+  check --release --locked --workspace --all-targets`, and the same with
+  `--features stealth,render`; the lines a crate compiles only with the
+  feature are checked by the second alone. Tests: those of the crates it
+  touches pass in each configuration, and the tests of this series pass:
+  `cargo nextest run --release -p obscura-net --features stealth`, `-p
+  obscura-cdp --features stealth`, `-p obscura-js --features stealth,render`,
+  and the same crates without features. `OBSCURA_ALLOW_PRIVATE_NETWORK` stays unset: upstream's
   tests of the private-network policy expect loopback to be refused. A test
   of this series that needs loopback turns the switch on inside the test, as
   upstream's loopback tests do (an `EnvOverride` guard in the test file;
   nextest runs every test in a process of its own), never in the command.
 - **End of the series, before every push, after every rebase:** the whole
-  workspace, `cargo nextest run --release --features render --no-fail-fast`,
-  and `cargo deny check`.
+  workspace, `cargo nextest run --release --features render --no-fail-fast`
+  and again without features, `cargo deny check`, and the stand in recu-dvr
+  on the binary built as a release is.
 - **After every rebase:** the obstacle course and the performance comparison of
   upstream (`CONTRIBUTING.md`), which need the companion `obscura-benchmark`
   repository.
@@ -101,30 +107,63 @@ tree around them is not, which is why nothing formats more than the new files.
 
 The binary that goes through the stand is built the way a release is (below).
 
-## Version and build
+## Build, version and release
 
 - The version is `<git describe --tags --match 'v*' HEAD>` without the leading
   `v`, plus `+fork.<N>`, where `N` is the number of commits of the series
-  (`git rev-list --count <base>..HEAD`); for example
-  `0.2.9-52-g1a2b3c4d+fork.8`. It is passed to the build as
-  `OBSCURA_VERSION` (read by `crates/obscura-cli/build.rs`; a build without it
-  falls back to upstream's own rules, a GitHub tag, an archive version or
-  `<package>-dev+<sha>`, none of which carries the marker). The `--match 'v*'` keeps the fork's own
-  release tag from shadowing the upstream tag on a release commit. The string
-  names the upstream tag, the distance and the commit; the release tag is
-  `fork/<version>` and a tag that disagrees with the version is a failed
-  build. The driver recognizes a fork build by `+fork.` in
-  `obscura --version` and pins the version together with the archive's
-  `SHA256SUMS`.
-- Build as upstream's release does, for the variant the driver uses:
-  `cargo build --locked --profile release-dist --target
-  x86_64-unknown-linux-gnu -p obscura-cli --bins --features render,stealth`, on
-  a runner with glibc 2.35 (Ubuntu 22.04) and upstream's Linux packages
-  (`cmake clang libclang-dev llvm-dev bubblewrap`). The artifact is named as
-  upstream names it, `obscura-x86_64-linux-stealth.tar.gz` with `obscura` and
-  `obscura-worker`, plus `SHA256SUMS`, `LICENSE` and this file.
-- Building and testing happen in a container with upstream's CI packages; no
-  build script of this tree runs on the host.
+  (`git rev-list --count <base>..HEAD`, the base is the merge-base with
+  `upstream/main`); the first commit of the series reads
+  `0.2.9-45-g<sha>+fork.1`.
+  `scripts/fork/version.sh` computes it for both the local build and the
+  workflow (the upstream ref comes from `FORK_UPSTREAM_REF`, default
+  `upstream/main`; the workflow fetches the public upstream `main` into
+  `refs/remotes/upstream/main` before calling it). With
+  `--expect-tag <tag>` the script succeeds only when `<tag>` is
+  `fork/<version>`: a tag and a version that disagree are a failed build.
+  The string is passed to the build as `OBSCURA_VERSION` (read by
+  `crates/obscura-cli/build.rs`; a build without it falls back to upstream's
+  own rules, a GitHub tag, an archive version or `<package>-dev+<sha>`, none
+  of which carries the marker). The `--match 'v*'` keeps the fork's own
+  release tag from shadowing the upstream tag on a release commit. The driver
+  recognizes a fork build by `+fork.` in `obscura --version` and pins the
+  version together with the archive's `SHA256SUMS`.
+- `scripts/fork/build-local.sh [--jobs N] [--output DIR]` builds and
+  packages on the owner's desktop. It computes the version on the host, builds
+  the builder image `obscura-fork-builder:local` when it is missing
+  (`rust:1-slim-bookworm` plus the packages of upstream's CI and of the
+  third-party build scripts), and runs the release build in a container capped
+  at 8 jobs and `FORK_MEMORY` (11g): the tree mounted read-only, the
+  target directory and the cargo home as host directories under
+  `${XDG_CACHE_HOME:-$HOME/.cache}/obscura-fork/`, so no build script of
+  this tree runs on the host. It leaves `obscura-x86_64-linux-stealth.tar.gz`
+  (`obscura`, `LICENSE`, this file), `SHA256SUMS` and the build log in the
+  output directory, `<target>/fork-dist/` by default, and prints
+  `obscura --version` and the two file names at the end. Its packaging
+  commands are the workflow's, kept literally in sync. One build at a time:
+  a desktop does not fit two of them next to each other. The builder is a
+  bookworm image (glibc 2.36) while the workflow's runner is ubuntu-22.04
+  (glibc 2.35, the floor of upstream's releases); the binary the local build
+  made at this commit asks for `GLIBC_2.35` at most (`objdump -T`), but only
+  the workflow's artifact is the one the driver pins. The v8 static archive
+  (`librusty_v8.a`) is reused from the target cache once a build has left it
+  there; a fresh cache takes a copy from an earlier build's target, or cargo
+  fetches it from the rusty_v8 release as upstream's builds do.
+- `.github/workflows/fork.yml` (`name: Fork`) runs on every push of
+  `recu/main` and of tags `fork/*`. Job `audit` runs `cargo deny check`
+  with the arguments of upstream's release workflow. Job `test` runs the
+  suites of the series, `-p obscura-net -p obscura-js -p obscura-cdp
+  -p obscura-browser`, with `stealth,render` and without features, the
+  private-network switch left unset. Job `build` fetches the public upstream
+  `main` for the merge-base, computes the version, checks `--expect-tag` on a
+  tag push, builds, smokes `obscura --version` and the V8 snapshot
+  (`obscura fetch "data:text/html,<title>ok</title>" --eval "1+1"`, so a
+  snapshot mismatch never ships), packages and uploads the archive with
+  `SHA256SUMS`. The test job excludes one upstream test,
+  `obscura_js::ops::tests::read_body_capped_rejects_oversized_streamed_body`:
+  it is red on the untouched upstream tree under rustc 1.100.1 (its error text
+  does not mention the cap), and fixing it is not part of the series. On a tag
+  push, job `release` verifies the checksums and publishes a prerelease of tag
+  `fork/<version>` carrying the archive and `SHA256SUMS`.
 
 ## Rebase and release
 
@@ -134,8 +173,9 @@ The binary that goes through the stand is built the way a release is (below).
 3. Push `recu/main` and upstream's tags to `origin` (upstream's publishing
    workflows stay disabled there), let the fork's workflow build the artifact,
    and run the stand on the artifact.
-4. Tag `fork/<version>`, publish the release with `SHA256SUMS`, and update
-   the pinned version and checksum in the driver.
+4. Tag `fork/<version>` and push it: the workflow's release job publishes
+   the prerelease with `SHA256SUMS`, and the pinned version and checksum in
+   the driver are updated from it.
 
 ## Upstream workflows
 
