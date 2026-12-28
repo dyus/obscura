@@ -519,6 +519,11 @@ pub async fn start_with_serve_options_and_platform(
     if first.is_none() {
         obscura_js::runtime::retain_read_only_heap();
     }
+    // The sink root is canonicalized once, at startup: a root that is missing
+    // or unwritable is warned about here, the process keeps serving, and every
+    // Fork.fetchToDisk answers sink_unavailable.
+    #[cfg(feature = "stealth")]
+    obscura_net::disk_sink::init_root();
     let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // This context is a configuration and persistence template. Every connection
@@ -1727,6 +1732,9 @@ async fn drive_session(
         match msg {
             ServerMessage::NewConnection { reply_tx } => {
                 connection_reply_tx = Some(reply_tx.clone());
+                // Background jobs (the disk sink) clone this and push their
+                // events directly; see CdpContext::connection_reply_tx.
+                ctx.connection_reply_tx = Some(reply_tx.clone());
                 // Upgrade succeeded. Overlap optional standby restoration
                 // with browser discovery and target creation, without waiting.
                 if ctx.pages.is_empty() {
@@ -1864,6 +1872,13 @@ async fn drive_session(
         runtime_pump_error_streak = 0;
 
     }
+
+    // The connection is gone: no driver waits for its sink jobs anymore, and
+    // a job that outlived the connection would keep writing into a directory
+    // the driver may already have deleted. Each cancelled job stops at its
+    // next await point and sends no event (the sender's channel is closed).
+    #[cfg(feature = "stealth")]
+    ctx.sink_jobs.cancel_all();
 
     // The connection thread merges this context's cookie delta into the
     // persistence template after the processor stops.

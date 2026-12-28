@@ -2132,6 +2132,7 @@ dependencies = [
  "data-url",
  "deno_core",
  "deno_error",
+ "futures-util",
  "getrandom 0.2.17",
  "hkdf",
  "hmac",
@@ -2149,6 +2150,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "url",
 ]
@@ -2174,6 +2176,7 @@ name = "obscura-net"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "compression-codecs",
  "encoding_rs",
  "futures-util",
@@ -2184,14 +2187,17 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "socket2",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "url",
  "wreq",
+ "wreq-proto",
  "wreq-util",
 ]
 

@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = []
-stealth = ["wreq", "wreq-util", "futures-util"]
+stealth = ["wreq", "wreq-util", "wreq-proto", "futures-util", "base64", "sha1"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }
@@ -26,15 +26,27 @@ encoding_rs = "0.8"
 tempfile = "3"
 psl = "2"
 futures-util = { version = "0.3", optional = true }
+# The Sec-WebSocket-Accept check of the upgrade dial (sha1 over key and GUID,
+# base64-encoded); both crates are in the lock already.
+base64 = { workspace = true, optional = true }
+sha1 = { version = "0.10", optional = true }
 # wreq and wreq-util are pre-release crates whose API changes between rc builds
 # (CertStore moved out of `tls`, `cert_store` renamed to `tls_cert_store`, the
 # Emulation builder reshuffled). A caret requirement let a fresh resolve pull a
 # newer, incompatible rc and broke `cargo build --features stealth` (issue #234).
 # Pin exact versions so the build always resolves to the API wreq_client.rs targets.
 wreq-util = { path = "../../vendor/wreq-util", version = "=3.0.0-rc.12", optional = true, features = ["emulation-compression"] }
+# Not re-exported by wreq: the wire writer registers OnPreserveHeaderCallback
+# per request, and only wreq-proto exposes that trait. Pinned to the exact
+# wreq-proto 0.2.5 that wreq =6.0.0-rc.29 resolves to, so the hook is the one
+# the HTTP/1 and HTTP/2 writers of this wreq actually call.
+wreq-proto = { version = "=0.2.5", default-features = false, optional = true }
 
 [dev-dependencies]
 socket2 = "0.6"
+# The upgrade probe wraps the dial's upgraded stream into a WebSocketStream
+# the way the page's WebSocket op does.
+tokio-tungstenite = { workspace = true }
 # TLS fixtures for the configured-roots tests: rcgen mints a throwaway CA + leaf,
 # tokio-rustls serves one HTTPS response with them. Pinned to the ring
 # provider so the test binary has a single rustls CryptoProvider (reqwest's

@@ -221,7 +221,12 @@ impl ObscuraModuleLoader {
                 let stealth = state.stealth_client.clone();
                 #[cfg(not(feature = "stealth"))]
                 let stealth: Option<std::sync::Arc<()>> = None;
-                Ok((client, stealth, state.callbacks.clone()))
+                // The page's own document is the top-level site of the frame
+                // tree: sec-fetch-storage-access of the wire profile runs
+                // against it, the module graph's CORS stays relative to the
+                // owning document.
+                let top_document = url::Url::parse(&state.url).ok();
+                Ok((client, stealth, state.callbacks.clone(), top_document))
             })(),
             None => self
                 .standalone_client
@@ -231,7 +236,7 @@ impl ObscuraModuleLoader {
                     let stealth = None;
                     #[cfg(not(feature = "stealth"))]
                     let stealth: Option<std::sync::Arc<()>> = None;
-                    (client, stealth, None)
+                    (client, stealth, None, None)
                 })
                 .ok_or_else(|| "No network context wired to module loader".to_string()),
         }
@@ -367,6 +372,7 @@ type PageNetwork = Result<
         Arc<obscura_net::ObscuraHttpClient>,
         StealthClient,
         Option<Arc<obscura_net::CallbackRegistry>>,
+        Option<url::Url>,
     ),
     String,
 >;
@@ -427,9 +433,10 @@ async fn fetch_module(
             body, redirected_from: Vec::new(),
         }
     } else {
-        let (client, stealth, callbacks) = page_network.map_err(io_err)?;
+        let (client, stealth, callbacks, top_document) = page_network.map_err(io_err)?;
         let request =
-            obscura_net::ResourceRequest::module_script(&document_url, &referrer);
+            obscura_net::ResourceRequest::module_script(&document_url, &referrer)
+                .from_top_level_document(top_document);
         #[cfg(feature = "stealth")]
         let response = match stealth {
             Some(stealth) => stealth

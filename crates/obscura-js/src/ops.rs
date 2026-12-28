@@ -11,17 +11,33 @@ use deno_core::OpState;
 use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
 use deno_core::op2;
 use deno_core::v8;
+use futures_util::{SinkExt as _, StreamExt as _};
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
+use obscura_net::{redirect_taints_origin, WireDestination, WireFacts};
+#[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
-    SameSiteContext, same_site,
+    cross_site_to_top_level, same_site, wire_class_of, wire_profile, CallbackRegistry,
+    CookieJar,
+    ObscuraHttpClient, RequestCredentials, RequestInfo, RequestMode, ResourceType, Response,
+    SameSiteContext, WireClass, WireRequest,
 };
 #[cfg(feature = "render")]
-use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
+use obscura_net::ResourceRequest;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Mutex;
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+        Message as WebSocketMessage,
+    },
+};
+#[cfg(feature = "stealth")]
+use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
 #[cfg(feature = "render")]
 use serde::Deserialize;
@@ -1291,10 +1307,7 @@ mod retained_body_tests {
 /// whether a body is *cached*) because real page fetches can be large.
 /// Configurable via `OBSCURA_FETCH_MAX_BODY_BYTES`.
 fn fetch_max_body_bytes() -> usize {
-    std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100 * 1024 * 1024)
+    obscura_net::fetch_max_body_bytes_override().unwrap_or(100 * 1024 * 1024)
 }
 
 /// Read a response body into memory, refusing bodies larger than `max` bytes —
@@ -4982,6 +4995,14 @@ fn request_origin(request_url: &str) -> Option<String> {
         .map(|url| url.origin().ascii_serialization())
 }
 
+fn request_credentials_of(credentials: FetchCredentials) -> RequestCredentials {
+    match credentials {
+        FetchCredentials::Omit => RequestCredentials::Omit,
+        FetchCredentials::Include => RequestCredentials::Include,
+        FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+    }
+}
+
 /// Fetch "append a request `Origin` header": cross-origin requests and any
 /// request whose method is neither GET nor HEAD carry the requester's origin.
 fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
@@ -5179,20 +5200,26 @@ fn cors_unsafe_request_header_names(headers: &HashMap<String, String>) -> Vec<St
     unsafe_names
 }
 
+/// The trimmed items of one comma-separated CORS response header. Both
+/// transports hand the check one value per name: the plain one joins repeated
+/// headers on the conversion to the map, the stealth one reads the merged
+/// response map of its transport.
 fn parse_cors_header_list<'a>(
-    headers: &'a reqwest::header::HeaderMap,
-    name: &'static str,
+    headers: &'a HashMap<String, String>,
+    name: &str,
 ) -> Option<Vec<&'a str>> {
+    // An absent header is an empty permission list, not a malformed one: the
+    // fetch then fails on the method or header check, as before.
+    let Some(value) = headers.get(name) else {
+        return Some(Vec::new());
+    };
     let mut items = Vec::new();
-    for value in headers.get_all(name).iter() {
-        let value = value.to_str().ok()?;
-        for item in value.split(',') {
-            let item = item.trim_matches([' ', '\t']);
-            if item.is_empty() || !item.bytes().all(is_http_token_byte) {
-                return None;
-            }
-            items.push(item);
+    for item in value.split(',') {
+        let item = item.trim_matches([' ', '\t']);
+        if item.is_empty() || !item.bytes().all(is_http_token_byte) {
+            return None;
         }
+        items.push(item);
     }
     Some(items)
 }
@@ -5209,6 +5236,92 @@ fn preflight_allows_header(name: &str, allowed: &[&str], credentialed: bool) -> 
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
         || (!name.eq_ignore_ascii_case("authorization") && !credentialed && allowed.contains(&"*"))
+}
+
+/// The preflight on the plain (reqwest) transport, taken when the page has no
+/// stealth client (or the build has no stealth feature): the wire profile's
+/// fetch metadata on the head the client builds, order aside, while the
+/// client's own accept-encoding and client hints stay, as on its fetch route.
+/// Returns the status and the response headers merged into one value per
+/// name, the shape the CORS checks read.
+/// The send is polled inside the owner's transport driver, where the plain
+/// fetch route polls its own.
+async fn send_plain_preflight(
+    owner: Option<&ObscuraHttpClient>,
+    client: &reqwest::Client,
+    url: &url::Url,
+    user_agent: &str,
+    method: &str,
+    access_control_request_headers: &str,
+    credentials: RequestCredentials,
+    document: Option<url::Url>,
+    top_level_document: Option<url::Url>,
+    page_origin: &str,
+) -> Result<(u16, HashMap<String, String>), deno_error::JsErrorBox> {
+    let profile = wire_profile(&WireRequest {
+        class: WireClass::Preflight,
+        mode: RequestMode::Cors,
+        credentials,
+        url,
+        document: document.as_ref(),
+        method,
+        browser_started: false,
+        // The preflight carries no body, so no content-length either.
+        has_body: false,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent,
+        // The plain preflight adds no accept-language header and reads none
+        // from the profile: the empty string is the "sends none" marker.
+        accept_language: "",
+        has_cookie: false,
+        cross_site_to_top_level_site: cross_site_to_top_level(
+            top_level_document.as_ref(),
+            document.as_ref(),
+            url,
+        ),
+        caller_headers: &[],
+    });
+    let mut request = client
+        .request(reqwest::Method::OPTIONS, url.as_str())
+        .timeout(fetch_timeout())
+        // The profile's origin rule covers every preflight; the page origin
+        // stands in when no document URL could be parsed.
+        .header("Origin", profile.value("origin").unwrap_or(page_origin))
+        .header("User-Agent", user_agent)
+        .header("Access-Control-Request-Method", method);
+    if let Some(site) = profile.value("sec-fetch-site") {
+        request = request.header("Sec-Fetch-Site", site);
+    }
+    request = request.header(
+        "Sec-Fetch-Mode",
+        profile.value("sec-fetch-mode").unwrap_or("cors"),
+    );
+    if let Some(dest) = profile.value("sec-fetch-dest") {
+        request = request.header("Sec-Fetch-Dest", dest);
+    }
+    if let Some(referer) = profile.value("referer") {
+        request = request.header("Referer", referer);
+    }
+    if !access_control_request_headers.is_empty() {
+        request = request.header("Access-Control-Request-Headers", access_control_request_headers);
+    }
+    let response = obscura_net::client::send_request(owner, request)
+        .await
+        .map_err(|e| {
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+        })?;
+    let status = response.status().as_u16();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in response.headers().iter() {
+        let Ok(value) = value.to_str() else { continue };
+        let entry = headers.entry(name.as_str().to_ascii_lowercase()).or_default();
+        if !entry.is_empty() {
+            entry.push_str(", ");
+        }
+        entry.push_str(value);
+    }
+    Ok((status, headers))
 }
 
 fn visible_response_headers(
@@ -5566,16 +5679,23 @@ async fn op_fetch_url(
     #[serde] options: FetchOptions,
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
-    // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    // async-op code-generation limit with another positional argument. The
+    // shim packs the realm's own document URL and frame id next to the
+    // destination: an aliased OpState cannot tell the op which realm called,
+    // and the wire profile needs the realm document (referer, sec-fetch-site)
+    // plus the frame id (to walk to the top-level document for
+    // sec-fetch-storage-access).
+    let (destination, cancel_rid, realm_document_url, realm_frame_id) = match options {
+        FetchOptions::Destination(destination) => (destination, None, None, None),
+        FetchOptions::Cancelable { cancel_rid, destination, document_url, frame_id } => {
+            (destination, cancel_rid, document_url, frame_id)
+        }
     };
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+        destination, cancel.clone(), realm_document_url, realm_frame_id);
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
             .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
@@ -5587,7 +5707,17 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    Cancelable {
+        destination: String,
+        #[serde(default)]
+        cancel_rid: Option<u32>,
+        /// The calling realm's own document URL (bootstrap.js) and frame id.
+        /// The OpState is aliased across realms, so the op cannot derive them.
+        #[serde(default)]
+        document_url: Option<String>,
+        #[serde(default)]
+        frame_id: Option<u32>,
+    },
 }
 
 /// The document URL a script subresource's `Referer` and `Sec-Fetch-Site`
@@ -5671,11 +5801,61 @@ fn script_subresource_headers(
     }
     headers
 }
+/// The documents a scripted request is signed against: the calling realm's
+/// own document, and the top-level document of the frame tree it belongs to.
+/// The OpState is aliased across realms, so the op cannot tell which realm
+/// called: the shim hands over the realm's document URL and frame id, and
+/// the top-level document comes from walking `parent_frame_id` to the page
+/// realm. A URL the shim left out or wrote unparsably falls back to the
+/// page's.
+fn realm_documents(
+    state: &Rc<RefCell<OpState>>,
+    realm_document_url: Option<String>,
+    realm_frame_id: Option<u32>,
+) -> (String, String) {
+    let state = state.borrow();
+    let page_url = state.borrow::<SharedState>().borrow().url.clone();
+    let realm_document = realm_document_url
+        .filter(|document| !document.is_empty() && url::Url::parse(document).is_ok())
+        .unwrap_or_else(|| page_url.clone());
+
+    // Frame 0 is the page realm. The walk is bounded, a malformed tree must
+    // not spin; a frame whose parents cannot be followed to the page realm
+    // signs against its own document, as a page without frames does.
+    let mut top_document = realm_document.clone();
+    let mut current = realm_frame_id.unwrap_or(0);
+    if current != 0 {
+        if let Some(registry) = state.try_borrow::<Rc<RefCell<RealmStates>>>() {
+            let registry = registry.borrow();
+            for _ in 0..FRAME_WALK_LIMIT {
+                if current == 0 {
+                    top_document = page_url;
+
+                    break;
+                }
+                let Some(frame) = registry.by_frame_id(current) else {
+                    break;
+                };
+                let parent = frame.borrow().parent_frame_id;
+                if parent == current {
+                    break;
+                }
+                current = parent;
+            }
+        }
+    }
+
+    (realm_document, top_document)
+}
+
+/// How many frame parents `realm_documents` follows before it gives up.
+const FRAME_WALK_LIMIT: u32 = 8;
 
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
     destination: String, cancel: Option<Rc<CancelHandle>>,
+    realm_document_url: Option<String>, realm_frame_id: Option<u32>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
@@ -5771,6 +5951,8 @@ async fn fetch_url_inner(
             document_url,
         )
     };
+    let (realm_document, top_document) =
+        realm_documents(&state, realm_document_url, realm_frame_id);
     // The private-network opt-in is a BrowserContext policy, not only a
     // process-wide environment setting.  Navigation already honours the
     // context's configured HTTP client; scripted fetch/XHR must use the same
@@ -5989,54 +6171,108 @@ async fn fetch_url_inner(
         && (!is_cors_safelisted_method(&req_method) || !unsafe_header_names.is_empty());
 
     if needs_preflight {
+        // The preflight signs like the request it precedes and, on a page
+        // with a stealth client, leaves through that same client: the same
+        // TLS, the same proxy and the same SSRF policy as every other request
+        // of the page. Its facts are the calling realm's document, the
+        // top-level document of its frame tree, cors mode, the fetch's
+        // credentials mode, no redirect hop.
+        let preflight_url = url::Url::parse(&url).map_err(|error| {
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", error))
+        })?;
+        let preflight_document = url::Url::parse(&realm_document)
+            .ok()
+            .or_else(|| url::Url::parse(&page_origin).ok());
+        let preflight_top_document = url::Url::parse(&top_document)
+            .ok()
+            .or_else(|| preflight_document.clone());
+        let preflight_credentials = request_credentials_of(credentials);
+        let access_control_request_headers = unsafe_header_names.join(",");
+
+        let preflight: (u16, HashMap<String, String>);
+
         #[cfg(feature = "stealth")]
-        let user_agent = {
+        {
             let stealth = {
                 let st = state.borrow();
                 let gs = st.borrow::<SharedState>().borrow();
                 gs.stealth_client.clone()
             };
-            match stealth {
-                Some(stealth) => stealth.user_agent().await,
-                None => user_agent.clone(),
+            if let Some(stealth) = stealth {
+                let facts = WireFacts {
+                    class: WireClass::Preflight,
+                    mode: RequestMode::Cors,
+                    credentials: preflight_credentials,
+                    document: preflight_document.clone(),
+                    top_level_document: preflight_top_document.clone(),
+                    previous_url: None,
+                    origin_tainted: false,
+                    browser_started: false,
+                };
+                let response = stealth
+                    .send_preflight(
+                        &preflight_url,
+                        method.as_str(),
+                        (!access_control_request_headers.is_empty())
+                            .then_some(access_control_request_headers.as_str()),
+                        &facts,
+                    )
+                    .await
+                    .map_err(|e| {
+                        deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                    })?;
+                preflight = (response.status, response.headers);
+            } else {
+                preflight = send_plain_preflight(
+                    http_client.as_deref(),
+                    &client,
+                    &preflight_url,
+                    &user_agent,
+                    method.as_str(),
+                    &access_control_request_headers,
+                    preflight_credentials,
+                    preflight_document,
+                    preflight_top_document,
+                    &page_origin,
+                )
+                .await?;
             }
-        };
-        let mut preflight_request = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .timeout(fetch_timeout())
-            .header("Origin", &page_origin)
-            .header("User-Agent", &user_agent)
-            .header("Access-Control-Request-Method", method.as_str());
-        if !unsafe_header_names.is_empty() {
-            preflight_request = preflight_request.header(
-                "Access-Control-Request-Headers",
-                unsafe_header_names.join(","),
-            );
         }
-        let preflight = obscura_net::client::send_request(http_client.as_deref(), preflight_request)
-            .await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
+        #[cfg(not(feature = "stealth"))]
+        {
+            preflight = send_plain_preflight(
+                http_client.as_deref(),
+                &client,
+                &preflight_url,
+                &user_agent,
+                method.as_str(),
+                &access_control_request_headers,
+                preflight_credentials,
+                preflight_document,
+                preflight_top_document,
+                &page_origin,
+            )
+            .await?;
+        }
+        let (preflight_status, preflight_headers) = preflight;
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
-        if !preflight.status().is_success() {
+        if !(200..300).contains(&preflight_status) {
             return Err(deno_error::JsErrorBox::generic(format!(
                 "CORS preflight returned HTTP {}",
-                preflight.status()
+                preflight_status
             )));
         }
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
 
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
         if !cors_response_allows(credentials, &page_origin, allowed_origin, allow_credentials) {
             return Err(deno_error::JsErrorBox::generic(format!(
@@ -6046,14 +6282,14 @@ async fn fetch_url_inner(
         }
 
         let allowed_methods =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-methods")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Methods value",
             )
         })?;
         let allowed_headers =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-headers")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Headers value",
@@ -6098,6 +6334,8 @@ async fn fetch_url_inner(
                 custom_headers.clone(),
                 body.clone(),
                 page_origin.clone(),
+                realm_document,
+                top_document,
                 mode.clone(),
                 credentials,
                 callbacks.clone(),
@@ -6486,6 +6724,12 @@ fn fetch_response(
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
 /// handling lives inside StealthHttpClient::send_single, which shares the
 /// context jar. Request identity and destination survive transport selection.
+/// Every hop carries the request's facts to the sender, which builds the
+/// request from the wire profile of its class: fetch()/XHR as ScriptFetch,
+/// a frame load as IframeNavigation, the frame's classic scripts and
+/// stylesheets as their subresource classes. The caller's header spelling is
+/// preserved for the wire: the profile's HTTP/1.1 view emits the names as the
+/// caller wrote them.
 #[cfg(feature = "stealth")]
 async fn stealth_fetch_all(
     state: Rc<RefCell<OpState>>,
@@ -6496,6 +6740,8 @@ async fn stealth_fetch_all(
     custom_headers: HashMap<String, String>,
     body: Vec<u8>,
     page_origin: String,
+    document_url: String,
+    top_document_url: String,
     mode: String,
     credentials: FetchCredentials,
     callbacks: Option<Arc<CallbackRegistry>>,
@@ -6510,7 +6756,7 @@ async fn stealth_fetch_all(
     page_id: String,
     request_id: String,
     resource_type_name: &str,
-    document_url: Option<url::Url>,
+    script_document: Option<url::Url>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -6520,11 +6766,48 @@ async fn stealth_fetch_all(
     let mut current_headers = custom_headers.clone();
     let mut redirects_followed: usize = 0;
     let mut redirected_from = Vec::new();
+    let mut origin_tainted = false;
     let mut crossed_origin = request_origin(&current_url)
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
-    let mut script_redirect_site = "same-origin";
+    let document = url::Url::parse(&document_url).ok().or_else(|| cookie_initiator.clone());
+    let top_document = url::Url::parse(&top_document_url).ok().or_else(|| document.clone());
+    // A script of an initial about:blank or srcdoc document is signed against
+    // its creator's document, the referrer source a browser uses for it too
+    // (issue #40): upstream's resolution of the script document.
+    let document = match (&document, &script_document) {
+        (Some(realm), Some(creator)) if realm.scheme() == "about" => Some(creator.clone()),
+        _ => document,
+    };
+    let wire_class = match resource_type {
+        // op_fetch_url reaches a Document destination only for a frame load
+        // (_loadIframeSrc in bootstrap.js), never as a top-level navigation.
+        ResourceType::Document => WireClass::IframeNavigation,
+        other => wire_class_of(other),
+    };
+    let wire_mode = match wire_class {
+        WireClass::IframeNavigation => RequestMode::Navigate,
+        _ => match mode.as_str() {
+            "no-cors" => RequestMode::NoCors,
+            "same-origin" => RequestMode::SameOrigin,
+            "navigate" => RequestMode::Navigate,
+            _ => RequestMode::Cors,
+        },
+    };
+    let wire_credentials = match wire_class {
+        // A classic script or stylesheet load carries credentials include
+        // (what ResourceRequest::subresource builds for these classes and
+        // what the measured subresource heads show: the same-origin script
+        // carries the page jar's cookie), and a frame navigation carries
+        // them because every navigation does. bootstrap passes
+        // 'same-origin' for the first two, a string from before the profile
+        // existed.
+        WireClass::IframeNavigation
+        | WireClass::Subresource(WireDestination::Script)
+        | WireClass::Subresource(WireDestination::Style) => RequestCredentials::Include,
+        _ => request_credentials_of(credentials),
+    };
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -6537,41 +6820,42 @@ async fn stealth_fetch_all(
             }
         };
 
-        let mut req_headers: HashMap<String, String> = HashMap::new();
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(&current_method, current_is_cross_origin) {
-            req_headers.insert("origin".to_string(), page_origin.clone());
-        }
-        for (k, v) in &current_headers {
-            req_headers.insert(k.to_lowercase(), v.clone());
-        }
-        // A script destination is fetched with the headers a browser sends for
-        // a script subresource (issue #40); other destinations are untouched.
-        if resource_type == ResourceType::Script {
-            if let Some(document) = document_url.as_ref() {
-                for (name, value) in
-                    script_subresource_headers(document, &parsed_current, script_redirect_site)
-                {
-                    let key = name.to_ascii_lowercase();
-                    if !req_headers.contains_key(&key) {
-                        req_headers.insert(key, value);
-                    }
-                }
-            }
-        }
-
-        let credentials_allowed = credentials.allows(&page_origin, &current_url);
+        // The jar rides the request on the credentials its head is signed
+        // with: a request that says `sec-fetch-storage-access: active`
+        // carries its cookie, as the measured cross-site heads do.
+        let credentials_allowed = match wire_credentials {
+            RequestCredentials::Omit => false,
+            RequestCredentials::Include => true,
+            RequestCredentials::SameOrigin => !current_is_cross_origin,
+        };
+        // The site of the top-level page decides with the realm's: a frame
+        // third-party to its page gets none of its Lax cookies.
         let cookie_context = credentials_allowed.then(|| {
-            if cookie_initiator
-                .as_ref()
-                .is_some_and(|source| same_site(source, &parsed_current))
-            {
-                SameSiteContext::SameSite
-            } else {
-                SameSiteContext::CrossSite
-            }
+            obscura_net::cookies::same_site_context_under(
+                cookie_initiator.as_ref(),
+                top_document.as_ref(),
+                &parsed_current,
+            )
         });
+        // The profile computes origin, referer and the sec-fetch-* values
+        // itself, so the profiled hop passes the caller's headers as they
+        // are.
+        let facts = WireFacts {
+            class: wire_class,
+            mode: wire_mode,
+            credentials: wire_credentials,
+            document: document.clone(),
+            top_level_document: top_document.clone(),
+            previous_url: redirected_from.last().cloned(),
+            origin_tainted,
+            // A frame load or a frame subresource never comes from the
+            // browser itself; the top-level navigations do not pass through
+            // this route.
+            browser_started: false,
+        };
+        let req_headers = current_headers.clone();
         let r = stealth
             .send_single_headers_with_context(
                 &current_method,
@@ -6581,6 +6865,7 @@ async fn stealth_fetch_all(
                 cookie_context,
                 credentials_allowed,
                 fetch_max_body_bytes().min(64 * 1024 * 1024),
+                Some(&facts),
             )
             .await
             .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
@@ -6683,9 +6968,7 @@ async fn stealth_fetch_all(
         if let Some(body) = overrides.body {
             current_body = body;
         }
-        if let Some(document) = document_url.as_ref() {
-            script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
-        }
+        origin_tainted |= redirect_taints_origin(document.as_ref(), &parsed_current, &next_url);
         redirected_from.push(parsed_current);
     };
 
@@ -7304,19 +7587,30 @@ mod tests {
 
     #[test]
     fn cors_preflight_rejects_malformed_permission_lists() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.append(
-            "access-control-allow-methods",
-            "GET, DELETE".parse().unwrap(),
+        let mut headers = HashMap::new();
+        // Repeated response headers reach the check as one merged value on
+        // both transports.
+        headers.insert(
+            "access-control-allow-methods".to_string(),
+            "GET, DELETE, PATCH".to_string(),
         );
-        headers.append("access-control-allow-methods", "PATCH".parse().unwrap());
         assert_eq!(
             parse_cors_header_list(&headers, "access-control-allow-methods"),
             Some(vec!["GET", "DELETE", "PATCH"])
         );
 
-        headers.append("access-control-allow-methods", "@invalid".parse().unwrap());
+        headers.insert(
+            "access-control-allow-methods".to_string(),
+            "GET, @invalid".to_string(),
+        );
         assert!(parse_cors_header_list(&headers, "access-control-allow-methods").is_none());
+
+        // Absent stays an empty permission list, not an error.
+        headers.remove("access-control-allow-methods");
+        assert_eq!(
+            parse_cors_header_list(&headers, "access-control-allow-methods"),
+            Some(Vec::new())
+        );
     }
 
     // #912 — a fulfilled binary body (non-UTF-8) must survive as exact bytes via
@@ -10830,6 +11124,416 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
     })
 }
 
+/// The sink and stream of one WebSocket, boxed so both dials share the
+/// resource: the carried dial hands over a plain TCP stream, the stealth dial
+/// hands over the upgraded connection of the stealth client.
+type ObscuraWsSink = std::pin::Pin<
+    Box<dyn futures_util::Sink<WebSocketMessage, Error = tokio_tungstenite::tungstenite::Error> + Send>,
+>;
+type ObscuraWsStream = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<Item = Result<WebSocketMessage, tokio_tungstenite::tungstenite::Error>>
+            + Send,
+    >,
+>;
+
+struct WebSocketResource {
+    sink: Mutex<ObscuraWsSink>,
+    stream: Mutex<ObscuraWsStream>,
+    cancel: Rc<CancelHandle>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl Resource for WebSocketResource {
+    fn close(self: Rc<Self>) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+}
+
+fn ws_resource(
+    state: &OpState,
+    rid: u32,
+) -> Result<Rc<WebSocketResource>, deno_error::JsErrorBox> {
+    state.resource_table.get::<WebSocketResource>(rid)
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))
+}
+
+fn validate_ws_addresses(
+    addresses: &[std::net::SocketAddr],
+    allow_private_network: bool,
+    host: &str,
+) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Err("WebSocket host resolved to no addresses".to_string());
+    }
+    if !allow_private_network {
+        if let Some(bad) = addresses.iter().find(|addr| obscura_net::is_forbidden_ip(addr.ip())) {
+            return Err(format!(
+                "SSRF blocked: '{host}' resolves to forbidden address {}",
+                bad.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+
+/// The dial is bounded like the fetch route: the connect and the handshake
+/// each get `OBSCURA_FETCH_TIMEOUT_MS`, so a host that drops packets or
+/// stalls after accept fails the socket instead of leaving its promise
+/// unsettled.
+const WS_DIAL_TIMEOUT: &str =
+    "WebSocket connection failed: the dial did not finish before the fetch timeout (OBSCURA_FETCH_TIMEOUT_MS)";
+const WS_CONNECT_TIMEOUT: &str =
+    "the connect did not finish before the fetch timeout (OBSCURA_FETCH_TIMEOUT_MS)";
+
+/// The calling realm's document, the way the fetch shim hands it over: an
+/// aliased OpState cannot tell which realm called, and a frame's socket
+/// carries the origin of the frame's document.
+#[derive(serde::Deserialize)]
+struct WsConnectOptions {
+    #[serde(default)]
+    document_url: Option<String>,
+    #[serde(default)]
+    frame_id: Option<u32>,
+}
+
+#[op2]
+#[string]
+async fn op_ws_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+    #[serde] options: WsConnectOptions,
+) -> Result<String, deno_error::JsErrorBox> {
+    let WsConnectOptions { document_url, frame_id } = options;
+    #[cfg(not(feature = "stealth"))]
+    let _ = (document_url, frame_id);
+    let mut gate_url = url::Url::parse(&url)
+        .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?;
+    let scheme = match gate_url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        other => return Err(deno_error::JsErrorBox::generic(format!(
+            "Forbidden WebSocket scheme '{other}' - only ws and wss are allowed"
+        ))),
+    };
+    let secure = scheme == "https";
+    gate_url.set_scheme(scheme).map_err(|_| {
+        deno_error::JsErrorBox::generic("Could not validate WebSocket URL")
+    })?;
+    let allow_private_network = {
+        let op_state = state.borrow();
+        let shared = op_state.borrow::<SharedState>().clone();
+        let allowed = shared.borrow().http_client.as_ref().is_some_and(|client| client.allow_private_network);
+        allowed
+    };
+    if let Err(reason) = validate_fetch_url(&gate_url, allow_private_network) {
+        return Err(deno_error::JsErrorBox::generic(reason));
+    }
+
+    // The carried dial below has no TLS of its own, and the fork keeps one
+    // TLS identity for the page (the emulation's): wss goes out only through
+    // the stealth client. Checked before the dial work so the error does not
+    // depend on DNS.
+    #[cfg(feature = "stealth")]
+    {
+        let has_stealth_client = {
+            let op_state = state.borrow();
+            let shared = op_state.borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            gs.stealth_client.is_some()
+        };
+        if secure && !has_stealth_client {
+            return Err(deno_error::JsErrorBox::generic(
+                "wss:// needs the page's stealth client: this dial carries no TLS identity of its own",
+            ));
+        }
+    }
+    #[cfg(not(feature = "stealth"))]
+    if secure {
+        return Err(deno_error::JsErrorBox::generic(
+            "wss:// needs the page's stealth client: this dial carries no TLS identity of its own",
+        ));
+    }
+
+    let host = gate_url.host_str()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket URL has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = gate_url.port_or_known_default()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket URL has no port"))?;
+    let addresses: Vec<std::net::SocketAddr> = lookup_host((host.as_str(), port))
+        .await
+        .map_err(|error| deno_error::JsErrorBox::generic(format!(
+            "WebSocket host resolution failed: {error}"
+        )))?
+        .collect();
+    let allow_ws_private = allow_private_network || obscura_net::env_allows_private_network();
+    if let Err(reason) = validate_ws_addresses(&addresses, allow_ws_private, &host) {
+        return Err(deno_error::JsErrorBox::generic(reason));
+    }
+
+    // The page's WebSocket goes out through the page's stealth client when
+    // the page has one: one TLS identity, one proxy and one cookie jar for
+    // everything the page sends, and the handshake head of the wire profile.
+    #[cfg(feature = "stealth")]
+    {
+        let stealth = {
+            let op_state = state.borrow();
+            let shared = op_state.borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            gs.stealth_client.clone()
+        };
+        if let Some(stealth) = stealth {
+            let ws_url = url::Url::parse(&url)
+                .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?;
+            let (realm_document, _) = realm_documents(&state, document_url, frame_id);
+            let document = url::Url::parse(&realm_document).ok();
+            // The per-connection nonce RFC 6455 asks the client to draw.
+            let mut key_bytes = [0u8; 16];
+            getrandom::getrandom(&mut key_bytes)
+                .map_err(|error| deno_error::JsErrorBox::generic(format!("WebSocket key generation failed: {error}")))?;
+            let key = BASE64.encode(key_bytes);
+            let handshake = tokio::time::timeout(
+                fetch_timeout(),
+                stealth.websocket_handshake(&ws_url, document.as_ref(), &key),
+            )
+            .await;
+            let upgraded = match handshake {
+                Ok(result) => result.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?,
+                Err(_) => return Err(deno_error::JsErrorBox::generic(WS_DIAL_TIMEOUT)),
+            };
+            let ws = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
+            let (sink, stream) = ws.split();
+            let rid = state.borrow_mut().resource_table.add(WebSocketResource {
+                sink: Mutex::new(Box::pin(sink)),
+                stream: Mutex::new(Box::pin(stream)),
+                cancel: CancelHandle::new_rc(),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            });
+            return Ok(rid.to_string());
+        }
+    }
+
+    let mut socket = None;
+    let mut last_error = None;
+    for address in addresses {
+        match tokio::time::timeout(fetch_timeout(), TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => { socket = Some(stream); break; }
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => last_error = Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                WS_CONNECT_TIMEOUT,
+            )),
+        }
+    }
+    let socket = socket.ok_or_else(|| {
+        deno_error::JsErrorBox::generic(match last_error {
+            Some(error) => format!("WebSocket connection failed: {error}"),
+            None => "WebSocket connection failed".to_string(),
+        })
+    })?;
+    let normalized_url = url::Url::parse(&url)
+        .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?
+        .to_string();
+    let request = normalized_url.into_client_request().map_err(|error| {
+        deno_error::JsErrorBox::generic(format!("Invalid WebSocket request: {error}"))
+    })?;
+    let handshake = tokio::time::timeout(fetch_timeout(), client_async(request, socket)).await;
+    let (ws, _) = match handshake {
+        Ok(result) => result.map_err(|error| {
+            deno_error::JsErrorBox::generic(format!("WebSocket handshake failed: {error}"))
+        })?,
+        Err(_) => return Err(deno_error::JsErrorBox::generic(WS_DIAL_TIMEOUT)),
+    };
+    let (sink, stream) = ws.split();
+    let rid = state.borrow_mut().resource_table.add(WebSocketResource {
+        sink: Mutex::new(Box::pin(sink)),
+        stream: Mutex::new(Box::pin(stream)),
+        cancel: CancelHandle::new_rc(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+    });
+    Ok(rid.to_string())
+}
+
+#[op2]
+#[string]
+async fn op_ws_next(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<String, deno_error::JsErrorBox> {
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    loop {
+        if resource.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok("null".to_string());
+        }
+        let message = async {
+            let mut stream = resource.stream.lock().await;
+            stream.next().await
+        }
+        .or_cancel(resource.cancel.clone())
+        .await;
+        let message = match message {
+            Ok(message) => message,
+            Err(_) => return Ok("null".to_string()),
+        };
+        match message {
+            None => {
+                resource.close();
+                return Ok("null".to_string());
+            }
+            Some(Err(error)) => {
+                resource.close();
+                return Ok(serde_json::json!({
+                    "type": "error",
+                    "message": error.to_string(),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Ping(payload))) => {
+                let mut sink = resource.sink.lock().await;
+                let _ = sink.send(WebSocketMessage::Pong(payload)).await;
+            }
+            Some(Ok(WebSocketMessage::Pong(_))) | Some(Ok(WebSocketMessage::Frame(_))) => {}
+            Some(Ok(WebSocketMessage::Text(text))) => {
+                return Ok(serde_json::json!({
+                    "type": "text",
+                    "text": text.as_str(),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Binary(bytes))) => {
+                return Ok(serde_json::json!({
+                    "type": "binary",
+                    "data": BASE64.encode(&bytes[..]),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Close(frame))) => {
+                let (code, reason) = frame.as_ref()
+                    .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                    .unwrap_or((u16::from(CloseCode::Normal), String::new()));
+                let reply = frame.unwrap_or(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "".into(),
+                });
+                {
+                    let mut sink = resource.sink.lock().await;
+                    let _ = sink.send(WebSocketMessage::Close(Some(reply))).await;
+                }
+                resource.close();
+                let mut reply = serde_json::json!({ "type": "close" });
+                reply["code"] = serde_json::json!(code);
+                reply["reason"] = serde_json::json!(reason);
+                return Ok(reply.to_string());
+            }
+        }
+    }
+}
+
+async fn ws_send(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    message: WebSocketMessage,
+) -> Result<(), deno_error::JsErrorBox> {
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    let result = async {
+        let mut sink = resource.sink.lock().await;
+        sink.send(message).await
+    }
+    .or_cancel(resource.cancel.clone())
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(deno_error::JsErrorBox::generic(error.to_string())),
+        Err(_) => Err(deno_error::JsErrorBox::generic("WebSocket send was cancelled")),
+    }
+}
+
+#[op2]
+async fn op_ws_send_text(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    #[string] text: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    ws_send(state, rid, WebSocketMessage::Text(text.into())).await
+}
+
+#[op2]
+async fn op_ws_send_binary(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    #[string] data_base64: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    let bytes = BASE64.decode(data_base64.as_bytes())
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+    ws_send(state, rid, WebSocketMessage::Binary(bytes.into())).await
+}
+
+#[op2]
+async fn op_ws_send_close(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    code: u32,
+    #[string] reason: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    if !matches!(code, 1000..=1004 | 1007..=1014 | 3000..=4999) {
+        return Err(deno_error::JsErrorBox::generic(format!(
+            "Invalid WebSocket close code {code}"
+        )));
+    }
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    let frame = CloseFrame {
+        code: CloseCode::from(code as u16),
+        reason: reason.into(),
+    };
+    let result = async {
+        let mut sink = resource.sink.lock().await;
+        sink.send(WebSocketMessage::Close(Some(frame))).await
+    }
+    .or_cancel(resource.cancel.clone())
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(deno_error::JsErrorBox::generic(error.to_string())),
+        Err(_) => Err(deno_error::JsErrorBox::generic("WebSocket close was cancelled")),
+    }
+}
+
+#[op2(fast)]
+fn op_ws_close(state: &mut OpState, rid: u32) {
+    if let Ok(resource) = state.resource_table.take_any(rid) {
+        resource.close();
+    }
+}
+
+#[cfg(test)]
+mod ws_tests {
+    use super::validate_ws_addresses;
+
+    #[test]
+    fn ws_addresses_reject_private_and_mixed_address_sets() {
+        let private: Vec<std::net::SocketAddr> = vec!["127.0.0.1:443".parse().unwrap()];
+        let mixed: Vec<std::net::SocketAddr> = vec![
+            "8.8.8.8:443".parse().unwrap(),
+            "10.0.0.5:443".parse().unwrap(),
+        ];
+
+        assert!(validate_ws_addresses(&private, false, "public.test").is_err());
+        assert!(validate_ws_addresses(&mixed, false, "public.test").is_err());
+        assert!(validate_ws_addresses(&private, true, "public.test").is_ok());
+        assert!(validate_ws_addresses(&[], true, "public.test").is_err());
+    }
+}
+
 pub fn build_extension() -> Extension {
     // deno_core keeps borrowed declaration tables in OpDeclStorage::Static.
     // Each fresh realm still gets its own op contexts and state.
@@ -10878,6 +11582,12 @@ pub fn build_extension() -> Extension {
         op_abort_signal_state(),
         op_fetch_body(),
         op_get_cookies(),
+        op_ws_connect(),
+        op_ws_next(),
+        op_ws_send_text(),
+        op_ws_send_binary(),
+        op_ws_send_close(),
+        op_ws_close(),
         op_set_cookie(),
         op_storage_access(),
         op_indexed_db(),
