@@ -30,7 +30,7 @@ use crate::client::{
     RequestMode, BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
-use crate::cookies::{same_site, CookieJar, SameSiteContext};
+use crate::cookies::{CookieJar, SameSiteContext};
 
 /// The wreq half of [`SsrfGuardResolver`]. `validate_url` only inspects the
 /// host *string*, so on its own it lets a public name that resolves inward
@@ -66,7 +66,7 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
 #[cfg(feature = "stealth")]
 use crate::wire_writer::WireHeaderWriter;
 #[cfg(feature = "stealth")]
-use crate::wire_profile::{wire_profile, WireClass, WireDestination, WireRequest};
+use crate::wire_profile::{cross_site_to_top_level, wire_profile, WireClass, WireDestination, WireRequest};
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -777,6 +777,36 @@ impl StealthHttpClient {
         })
     }
 
+    /// The CORS preflight of a scripted fetch(): one OPTIONS request of the
+    /// preflight class, built from the wire profile, with the proxy and the
+    /// SSRF policy of this client like every other request. The caller
+    /// supplies the two access-control values and the profile facts; the body
+    /// is empty, no cookie travels in either direction and redirects are not
+    /// followed (a redirected preflight answer fails the fetch, per the
+    /// Fetch spec's redirect handling of the preflight response).
+    pub async fn send_preflight(
+        &self,
+        url: &Url,
+        access_control_request_method: &str,
+        access_control_request_headers: Option<&str>,
+        facts: &WireFacts,
+    ) -> Result<StealthResponseHeaders, ObscuraNetError> {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        headers.insert(
+            "Access-Control-Request-Method".to_string(),
+            access_control_request_method.to_string(),
+        );
+        if let Some(names) = access_control_request_headers {
+            headers.insert("Access-Control-Request-Headers".to_string(), names.to_string());
+        }
+        // The preflight's own body is empty and its response body is never
+        // read; the cap bounds a read nobody performs.
+        self.send_single_headers_with_context(
+            "OPTIONS", url, &headers, &[], None, false, 64 * 1024 * 1024, Some(facts),
+        )
+        .await
+    }
+
     /// Preserve request policy and cookie handling while deferring body reads.
     ///
     /// With `facts` (fetch()/XHR and Runtime.evaluate) the request leaves with
@@ -820,7 +850,10 @@ impl StealthHttpClient {
             }
             None => self.build_legacy_single(&req_method, url, headers, body, cookie_context).await?,
         };
-        self.execute_single(request, url, store_cookies, max_body_bytes).await
+        // A profiled request's answer reaches the page's CORS checks, which
+        // the plain transport hands one merged value per header.
+        self.execute_single(request, url, store_cookies, max_body_bytes, facts.is_some())
+            .await
     }
 
     /// Today's request build: emulation defaults from the client level, caller
@@ -910,21 +943,23 @@ impl StealthHttpClient {
         let mut cookie_value = cookie_context
             .map(|context| self.cookie_jar.get_cookie_header_in_context(url, context))
             .unwrap_or_default();
-        if cookie_value.is_empty() {
+        if cookie_value.is_empty() && facts.class != WireClass::Preflight {
+            // The preflight class carries no cookie: Chromium sends none and
+            // its measured table has no slot for one, so even a caller cookie
+            // (an interception rewrite can produce one) stays off it.
             cookie_value = caller
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
                 .map(|(_, value)| value.clone())
                 .unwrap_or_default();
         }
-        // sec-fetch-storage-access runs against the top-level site, per hop
-        // against the hop URL; without a frame tree the owning document
-        // stands in for the top-level document.
-        let cross_site_to_top_level_site = facts
-            .top_level_document
-            .as_ref()
-            .or(facts.document.as_ref())
-            .is_some_and(|top| !same_site(top, url));
+        // sec-fetch-storage-access runs against the top-level site of the
+        // page, per hop against the hop URL.
+        let cross_site_to_top_level_site = cross_site_to_top_level(
+            facts.top_level_document.as_ref(),
+            facts.document.as_ref(),
+            url,
+        );
         // A method that frames a body carries content-length even with an
         // empty one; the HTTP stack writes the header for it.
         let has_body =
@@ -1006,13 +1041,17 @@ impl StealthHttpClient {
         finalize_profiled_hop(builder, &writer)
     }
 
-    /// Send one built single request and defer the bounded body read.
+    /// Send one built single request and defer the bounded body read. With
+    /// `merge_headers` a repeated response header line is folded into one
+    /// comma-separated value (RFC 9110 section 5.3), as the plain client
+    /// does; without it the map keeps the last line, as it always did.
     async fn execute_single(
         &self,
         request: wreq::Request,
         url: &Url,
         store_cookies: bool,
         max_body_bytes: usize,
+        merge_headers: bool,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         let in_flight = InFlightGuard::new(&self.in_flight);
         let resp = self.client()?.execute(request).await.map_err(|e| {
@@ -1027,11 +1066,15 @@ impl StealthHttpClient {
                 }
             }
         }
-        let response_headers: HashMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        let mut response_headers: HashMap<String, String> = HashMap::new();
+        for (k, v) in resp.headers().iter() {
+            let (name, value) = (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string());
+            if merge_headers {
+                crate::client::merge_response_header(&mut response_headers, name, value);
+            } else {
+                response_headers.insert(name, value);
+            }
+        }
         let body_url = url.clone();
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
@@ -2025,6 +2068,55 @@ mod tests {
         assert_eq!(lines[position - 1], "sec-ch-ua-platform: \"Linux\"");
         assert_eq!(lines[position + 1], format!("User-Agent: {UA_159}"));
         assert_eq!(lines.len(), 15, "the caller header must add one line: {wire}");
+    }
+
+    // Cross-site CORS preflight from page script: the head equals the measured
+    // Chromium HTTP/1.1 preflight line by line (the `preflight` class of the
+    // golden). No client hints, no cookie (the jar holds one here), the two
+    // access-control headers in their measured slots, `sec-fetch-mode` before
+    // `sec-fetch-site`, no `priority` on HTTP/1.1.
+    #[tokio::test]
+    async fn cross_site_preflight_leaves_with_the_chromium_head() {
+        let (url, server) = head_fixture_on("127.0.0.2");
+        let document = url::Url::parse("http://127.0.0.1:1/page").unwrap();
+        let jar = Arc::new(CookieJar::new());
+        jar.set_cookie("session=1; Path=/", &url);
+        let client = StealthHttpClient::with_proxy(jar, None, true)
+            .with_user_agent(Some(UA_159.into()));
+        // The page lives on a site of its own, cross-site to the peer.
+        let facts = WireFacts {
+            class: WireClass::Preflight,
+            mode: RequestMode::Cors,
+            credentials: RequestCredentials::SameOrigin,
+            document: Some(document),
+            top_level_document: Some(url::Url::parse("http://example.com/page").unwrap()),
+            previous_url: None,
+            origin_tainted: false,
+            browser_started: false,
+        };
+        let response = client
+            .send_preflight(&url, "GET", Some("x-requested-with"), &facts)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        assert!(wire.starts_with("OPTIONS "), "{wire}");
+        let expected = vec![
+            format!("Host: {}", url.authority()),
+            "Connection: keep-alive".to_string(),
+            "Accept: */*".to_string(),
+            "Access-Control-Request-Method: GET".to_string(),
+            "Access-Control-Request-Headers: x-requested-with".to_string(),
+            "Origin: http://127.0.0.1:1".to_string(),
+            "User-Agent: ".to_string() + UA_159,
+            "Sec-Fetch-Mode: cors".to_string(),
+            "Sec-Fetch-Site: cross-site".to_string(),
+            "Sec-Fetch-Dest: empty".to_string(),
+            "Referer: http://127.0.0.1:1/".to_string(),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            "Accept-Language: ".to_string() + LANG,
+        ];
+        assert_eq!(head_lines(&wire), expected, "cross-site preflight head: {wire}");
     }
 
 }

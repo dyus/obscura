@@ -30,11 +30,12 @@ pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
 pub use stealth_platform::StealthPlatform;
 pub use wire_profile::{
-    h1_header_name, wire_profile, WireClass, WireDestination, WireProfile, WireRequest,
+    cross_site_to_top_level, h1_header_name, wire_profile, WireClass, WireDestination, WireProfile,
+    WireRequest,
 };
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
-    WireFacts, StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
+    StealthHttpClient, WireFacts, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
     STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT,
 };
 

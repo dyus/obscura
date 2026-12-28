@@ -14,17 +14,16 @@ use deno_core::v8;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
-use obscura_net::{WireClass, WireDestination, WireFacts};
+use obscura_net::{WireDestination, WireFacts};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
-    SameSiteContext, same_site,
+    cross_site_to_top_level, same_site, wire_profile, CallbackRegistry, CookieJar,
+    ObscuraHttpClient, RequestCredentials, RequestInfo, RequestMode, ResourceType, Response,
+    SameSiteContext, WireClass, WireRequest,
 };
 #[cfg(feature = "render")]
 use obscura_net::ResourceRequest;
-#[cfg(any(feature = "render", feature = "stealth"))]
-use obscura_net::{RequestCredentials, RequestMode};
 use tokio::sync::Mutex;
 
 #[cfg(feature = "render")]
@@ -5183,20 +5182,26 @@ fn cors_unsafe_request_header_names(headers: &HashMap<String, String>) -> Vec<St
     unsafe_names
 }
 
+/// The trimmed items of one comma-separated CORS response header. Both
+/// transports hand the check one value per name: the plain one joins repeated
+/// headers on the conversion to the map, the stealth one reads the merged
+/// response map of its transport.
 fn parse_cors_header_list<'a>(
-    headers: &'a reqwest::header::HeaderMap,
-    name: &'static str,
+    headers: &'a HashMap<String, String>,
+    name: &str,
 ) -> Option<Vec<&'a str>> {
+    // An absent header is an empty permission list, not a malformed one: the
+    // fetch then fails on the method or header check, as before.
+    let Some(value) = headers.get(name) else {
+        return Some(Vec::new());
+    };
     let mut items = Vec::new();
-    for value in headers.get_all(name).iter() {
-        let value = value.to_str().ok()?;
-        for item in value.split(',') {
-            let item = item.trim_matches([' ', '\t']);
-            if item.is_empty() || !item.bytes().all(is_http_token_byte) {
-                return None;
-            }
-            items.push(item);
+    for item in value.split(',') {
+        let item = item.trim_matches([' ', '\t']);
+        if item.is_empty() || !item.bytes().all(is_http_token_byte) {
+            return None;
         }
+        items.push(item);
     }
     Some(items)
 }
@@ -5213,6 +5218,92 @@ fn preflight_allows_header(name: &str, allowed: &[&str], credentialed: bool) -> 
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
         || (!name.eq_ignore_ascii_case("authorization") && !credentialed && allowed.contains(&"*"))
+}
+
+/// The preflight on the plain (reqwest) transport, taken when the page has no
+/// stealth client (or the build has no stealth feature): the wire profile's
+/// fetch metadata on the head the client builds, order aside, while the
+/// client's own accept-encoding and client hints stay, as on its fetch route.
+/// Returns the status and the response headers merged into one value per
+/// name, the shape the CORS checks read.
+/// The send is polled inside the owner's transport driver, where the plain
+/// fetch route polls its own.
+async fn send_plain_preflight(
+    owner: Option<&ObscuraHttpClient>,
+    client: &reqwest::Client,
+    url: &url::Url,
+    user_agent: &str,
+    method: &str,
+    access_control_request_headers: &str,
+    credentials: RequestCredentials,
+    document: Option<url::Url>,
+    top_level_document: Option<url::Url>,
+    page_origin: &str,
+) -> Result<(u16, HashMap<String, String>), deno_error::JsErrorBox> {
+    let profile = wire_profile(&WireRequest {
+        class: WireClass::Preflight,
+        mode: RequestMode::Cors,
+        credentials,
+        url,
+        document: document.as_ref(),
+        method,
+        browser_started: false,
+        // The preflight carries no body, so no content-length either.
+        has_body: false,
+        previous_url: None,
+        origin_tainted: false,
+        user_agent,
+        // The plain preflight adds no accept-language header and reads none
+        // from the profile: the empty string is the "sends none" marker.
+        accept_language: "",
+        has_cookie: false,
+        cross_site_to_top_level_site: cross_site_to_top_level(
+            top_level_document.as_ref(),
+            document.as_ref(),
+            url,
+        ),
+        caller_headers: &[],
+    });
+    let mut request = client
+        .request(reqwest::Method::OPTIONS, url.as_str())
+        .timeout(fetch_timeout())
+        // The profile's origin rule covers every preflight; the page origin
+        // stands in when no document URL could be parsed.
+        .header("Origin", profile.value("origin").unwrap_or(page_origin))
+        .header("User-Agent", user_agent)
+        .header("Access-Control-Request-Method", method);
+    if let Some(site) = profile.value("sec-fetch-site") {
+        request = request.header("Sec-Fetch-Site", site);
+    }
+    request = request.header(
+        "Sec-Fetch-Mode",
+        profile.value("sec-fetch-mode").unwrap_or("cors"),
+    );
+    if let Some(dest) = profile.value("sec-fetch-dest") {
+        request = request.header("Sec-Fetch-Dest", dest);
+    }
+    if let Some(referer) = profile.value("referer") {
+        request = request.header("Referer", referer);
+    }
+    if !access_control_request_headers.is_empty() {
+        request = request.header("Access-Control-Request-Headers", access_control_request_headers);
+    }
+    let response = obscura_net::client::send_request(owner, request)
+        .await
+        .map_err(|e| {
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+        })?;
+    let status = response.status().as_u16();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in response.headers().iter() {
+        let Ok(value) = value.to_str() else { continue };
+        let entry = headers.entry(name.as_str().to_ascii_lowercase()).or_default();
+        if !entry.is_empty() {
+            entry.push_str(", ");
+        }
+        entry.push_str(value);
+    }
+    Ok((status, headers))
 }
 
 fn visible_response_headers(
@@ -5699,7 +5790,6 @@ fn script_subresource_headers(
 /// the top-level document comes from walking `parent_frame_id` to the page
 /// realm. A URL the shim left out or wrote unparsably falls back to the
 /// page's.
-#[cfg(feature = "stealth")]
 fn realm_documents(
     state: &Rc<RefCell<OpState>>,
     realm_document_url: Option<String>,
@@ -5741,7 +5831,6 @@ fn realm_documents(
 }
 
 /// How many frame parents `realm_documents` follows before it gives up.
-#[cfg(feature = "stealth")]
 const FRAME_WALK_LIMIT: u32 = 8;
 
 async fn fetch_url_inner(
@@ -5844,11 +5933,8 @@ async fn fetch_url_inner(
             document_url,
         )
     };
-    #[cfg(feature = "stealth")]
     let (realm_document, top_document) =
         realm_documents(&state, realm_document_url, realm_frame_id);
-    #[cfg(not(feature = "stealth"))]
-    let _ = (realm_document_url, realm_frame_id);
     // The private-network opt-in is a BrowserContext policy, not only a
     // process-wide environment setting.  Navigation already honours the
     // context's configured HTTP client; scripted fetch/XHR must use the same
@@ -6067,54 +6153,112 @@ async fn fetch_url_inner(
         && (!is_cors_safelisted_method(&req_method) || !unsafe_header_names.is_empty());
 
     if needs_preflight {
+        // The preflight signs like the request it precedes and, on a page
+        // with a stealth client, leaves through that same client: the same
+        // TLS, the same proxy and the same SSRF policy as every other request
+        // of the page. Its facts are the calling realm's document, the
+        // top-level document of its frame tree, cors mode, the fetch's
+        // credentials mode, no redirect hop.
+        let preflight_url = url::Url::parse(&url).map_err(|error| {
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", error))
+        })?;
+        let preflight_document = url::Url::parse(&realm_document)
+            .ok()
+            .or_else(|| url::Url::parse(&page_origin).ok());
+        let preflight_top_document = url::Url::parse(&top_document)
+            .ok()
+            .or_else(|| preflight_document.clone());
+        let preflight_credentials = match credentials {
+            FetchCredentials::Omit => RequestCredentials::Omit,
+            FetchCredentials::Include => RequestCredentials::Include,
+            FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+        };
+        let access_control_request_headers = unsafe_header_names.join(",");
+
+        let preflight: (u16, HashMap<String, String>);
+
         #[cfg(feature = "stealth")]
-        let user_agent = {
+        {
             let stealth = {
                 let st = state.borrow();
                 let gs = st.borrow::<SharedState>().borrow();
                 gs.stealth_client.clone()
             };
-            match stealth {
-                Some(stealth) => stealth.user_agent().await,
-                None => user_agent.clone(),
+            if let Some(stealth) = stealth {
+                let facts = WireFacts {
+                    class: WireClass::Preflight,
+                    mode: RequestMode::Cors,
+                    credentials: preflight_credentials,
+                    document: preflight_document.clone(),
+                    top_level_document: preflight_top_document.clone(),
+                    previous_url: None,
+                    origin_tainted: false,
+                    browser_started: false,
+                };
+                let response = stealth
+                    .send_preflight(
+                        &preflight_url,
+                        method.as_str(),
+                        (!access_control_request_headers.is_empty())
+                            .then_some(access_control_request_headers.as_str()),
+                        &facts,
+                    )
+                    .await
+                    .map_err(|e| {
+                        deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                    })?;
+                preflight = (response.status, response.headers);
+            } else {
+                preflight = send_plain_preflight(
+                    http_client.as_deref(),
+                    &client,
+                    &preflight_url,
+                    &user_agent,
+                    method.as_str(),
+                    &access_control_request_headers,
+                    preflight_credentials,
+                    preflight_document,
+                    preflight_top_document,
+                    &page_origin,
+                )
+                .await?;
             }
-        };
-        let mut preflight_request = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .timeout(fetch_timeout())
-            .header("Origin", &page_origin)
-            .header("User-Agent", &user_agent)
-            .header("Access-Control-Request-Method", method.as_str());
-        if !unsafe_header_names.is_empty() {
-            preflight_request = preflight_request.header(
-                "Access-Control-Request-Headers",
-                unsafe_header_names.join(","),
-            );
         }
-        let preflight = obscura_net::client::send_request(http_client.as_deref(), preflight_request)
-            .await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
+        #[cfg(not(feature = "stealth"))]
+        {
+            preflight = send_plain_preflight(
+                http_client.as_deref(),
+                &client,
+                &preflight_url,
+                &user_agent,
+                method.as_str(),
+                &access_control_request_headers,
+                preflight_credentials,
+                preflight_document,
+                preflight_top_document,
+                &page_origin,
+            )
+            .await?;
+        }
+        let (preflight_status, preflight_headers) = preflight;
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
-        if !preflight.status().is_success() {
+        if !(200..300).contains(&preflight_status) {
             return Err(deno_error::JsErrorBox::generic(format!(
                 "CORS preflight returned HTTP {}",
-                preflight.status()
+                preflight_status
             )));
         }
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
 
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
         if !cors_response_allows(credentials, &page_origin, allowed_origin, allow_credentials) {
             return Err(deno_error::JsErrorBox::generic(format!(
@@ -6124,14 +6268,14 @@ async fn fetch_url_inner(
         }
 
         let allowed_methods =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-methods")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Methods value",
             )
         })?;
         let allowed_headers =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-headers")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Headers value",
@@ -7446,19 +7590,30 @@ mod tests {
 
     #[test]
     fn cors_preflight_rejects_malformed_permission_lists() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.append(
-            "access-control-allow-methods",
-            "GET, DELETE".parse().unwrap(),
+        let mut headers = HashMap::new();
+        // Repeated response headers reach the check as one merged value on
+        // both transports.
+        headers.insert(
+            "access-control-allow-methods".to_string(),
+            "GET, DELETE, PATCH".to_string(),
         );
-        headers.append("access-control-allow-methods", "PATCH".parse().unwrap());
         assert_eq!(
             parse_cors_header_list(&headers, "access-control-allow-methods"),
             Some(vec!["GET", "DELETE", "PATCH"])
         );
 
-        headers.append("access-control-allow-methods", "@invalid".parse().unwrap());
+        headers.insert(
+            "access-control-allow-methods".to_string(),
+            "GET, @invalid".to_string(),
+        );
         assert!(parse_cors_header_list(&headers, "access-control-allow-methods").is_none());
+
+        // Absent stays an empty permission list, not an error.
+        headers.remove("access-control-allow-methods");
+        assert_eq!(
+            parse_cors_header_list(&headers, "access-control-allow-methods"),
+            Some(Vec::new())
+        );
     }
 
     // #912 — a fulfilled binary body (non-UTF-8) must survive as exact bytes via

@@ -27580,6 +27580,493 @@ mod tests {
         assert!(!fetch_wire.contains("\r\nCookie:"), "{fetch_wire}");
     }
 
+    // The answers of the preflight tests' raw listener. The first three
+    // belong to tests that only the stealth transport has.
+    #[cfg(feature = "stealth")]
+    const PREFLIGHT_ALLOWED: &str = "HTTP/1.1 204 No Content\r\n\
+         Access-Control-Allow-Origin: http://example.com\r\n\
+         Access-Control-Allow-Headers: x-requested-with\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n";
+    #[cfg(feature = "stealth")]
+    const PREFLIGHT_REDIRECT: &str = "HTTP/1.1 302 Found\r\n\
+         Location: /elsewhere\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n";
+    #[cfg(feature = "stealth")]
+    const FETCH_ALLOWED: &str = "HTTP/1.1 200 OK\r\n\
+         Access-Control-Allow-Origin: http://example.com\r\n\
+         Content-Length: 2\r\nConnection: close\r\n\r\nok";
+    const PREFLIGHT_EMPTY: &str =
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const FETCH_PLAIN: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    // A raw listener for the preflight tests: every request head goes to the
+    // channel, and the answer is what `respond` returns for it.
+    fn preflight_listener(
+        respond: impl Fn(&str) -> &'static str + Send + 'static,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_string();
+                let _ = requests_tx.send(request.clone());
+                let _ = stream.write_all(respond(&request).as_bytes());
+            }
+        });
+        (address, requests_rx)
+    }
+
+    fn next_request(requests: &std::sync::mpsc::Receiver<String>) -> String {
+        requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("wire request")
+    }
+
+    fn no_request(requests: &std::sync::mpsc::Receiver<String>) -> bool {
+        requests
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err()
+    }
+
+    // A page on example.com on the plain transport, its client built with
+    // the private-network opt-in of the argument.
+    fn preflight_runtime(allow_private_network: bool) -> ObscuraJsRuntime {
+        let rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                allow_private_network,
+            ),
+        ));
+        rt
+    }
+
+    #[cfg(feature = "stealth")]
+    fn stealth_client_for(
+        allow_private_network: bool,
+    ) -> std::sync::Arc<obscura_net::StealthHttpClient> {
+        std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            std::sync::Arc::new(obscura_net::CookieJar::new()),
+            None,
+            allow_private_network,
+        ))
+    }
+
+    // The scenario fetch of the preflight tests: a GET with the caller
+    // header that forces a preflight. Answers the body the page read, or
+    // "rejected" when the fetch failed.
+    async fn preflight_fetch(rt: &mut ObscuraJsRuntime, target: &str) -> serde_json::Value {
+        rt.call_function_on_for_cdp(
+            &format!(
+                r#"async () => {{
+                    return await fetch({target:?}, {{
+                        headers: {{"X-Requested-With": "Fetch"}},
+                    }}).then((response) => response.text(), () => "rejected");
+                }}"#
+            ),
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap()
+    }
+
+    // The stealth preflight of that fetch carries the profile's preflight
+    // head through the fetch route: the two access-control headers, the
+    // origin, no client hints, no cookie, the sec-fetch-* of the profile and
+    // the referer of the calling realm's document, in the measured order.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_preflight_leaves_with_the_profile_head() {
+        let (address, requests) = preflight_listener(|request| {
+            if request.starts_with("OPTIONS ") {
+                PREFLIGHT_ALLOWED
+            } else {
+                FETCH_ALLOWED
+            }
+        });
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        assert_eq!(
+            preflight_fetch(&mut rt, &format!("http://{address}/resource")).await,
+            serde_json::json!("ok")
+        );
+
+        let preflight = next_request(&requests);
+        let fetch_wire = next_request(&requests);
+        assert!(preflight.starts_with("OPTIONS /resource "), "{preflight}");
+        assert!(fetch_wire.starts_with("GET /resource "), "{fetch_wire}");
+        let agent = fetch_wire
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("user-agent")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("the stealth request carries a user agent");
+        let expected = vec![
+            format!("Host: {address}"),
+            "Connection: keep-alive".to_string(),
+            "Accept: */*".to_string(),
+            "Access-Control-Request-Method: GET".to_string(),
+            "Access-Control-Request-Headers: x-requested-with".to_string(),
+            "Origin: http://example.com".to_string(),
+            format!("User-Agent: {agent}"),
+            "Sec-Fetch-Mode: cors".to_string(),
+            "Sec-Fetch-Site: cross-site".to_string(),
+            "Sec-Fetch-Dest: empty".to_string(),
+            "Referer: http://example.com/".to_string(),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            "Accept-Language: en-US,en;q=0.9".to_string(),
+        ];
+        let head: Vec<String> = preflight
+            .trim_end()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(head, expected, "stealth preflight head: {preflight}");
+    }
+
+    // A private-network destination stays refused without the opt-in on
+    // either transport: the fetch rejects at the same gate and neither the
+    // preflight nor the request leaves.
+    async fn assert_preflight_refuses_private_network(stealth: bool) {
+        // The suite may run with the env opt-in set; this test needs it off.
+        // nextest runs every test in a process of its own.
+        std::env::remove_var("OBSCURA_ALLOW_PRIVATE_NETWORK");
+        let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let target = format!("http://{}/resource", listener.local_addr().unwrap());
+        let mut rt = preflight_runtime(false);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(stealth_client_for(false));
+        }
+        assert_eq!(
+            preflight_fetch(&mut rt, &target).await,
+            serde_json::json!("rejected"),
+            "stealth={stealth}"
+        );
+        listener.set_nonblocking(true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            listener.accept().is_err(),
+            "stealth={stealth}: nothing may connect to a refused private-network address"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preflight_refuses_private_network_without_the_opt_in() {
+        assert_preflight_refuses_private_network(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_preflight_refuses_private_network_without_the_opt_in() {
+        assert_preflight_refuses_private_network(true).await;
+    }
+
+    // The preflight answer without Access-Control-Allow-Origin fails the
+    // fetch, as before, and the request itself never leaves.
+    async fn assert_preflight_without_allow_origin_fails(stealth: bool) {
+        let (address, requests) = preflight_listener(|_| PREFLIGHT_EMPTY);
+        let mut rt = preflight_runtime(true);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(stealth_client_for(true));
+        }
+        assert_eq!(
+            preflight_fetch(&mut rt, &format!("http://{address}/resource")).await,
+            serde_json::json!("rejected"),
+            "stealth={stealth}"
+        );
+        let preflight = next_request(&requests);
+        assert!(preflight.starts_with("OPTIONS "), "stealth={stealth}: {preflight}");
+        assert!(
+            no_request(&requests),
+            "stealth={stealth}: a preflight without Access-Control-Allow-Origin must not be followed by the request"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preflight_without_allow_origin_fails_the_fetch() {
+        assert_preflight_without_allow_origin_fails(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_preflight_without_allow_origin_fails_the_fetch() {
+        assert_preflight_without_allow_origin_fails(true).await;
+    }
+
+    // A redirected preflight answer fails the stealth fetch and is not
+    // followed: the plain client's preflight follows redirects as it always
+    // did, so this one is the stealth transport's alone.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_redirected_preflight_answer_fails_the_fetch() {
+        let (address, requests) = preflight_listener(|_| PREFLIGHT_REDIRECT);
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        assert_eq!(
+            preflight_fetch(&mut rt, &format!("http://{address}/resource")).await,
+            serde_json::json!("rejected")
+        );
+        let preflight = next_request(&requests);
+        assert!(preflight.starts_with("OPTIONS "), "{preflight}");
+        assert!(
+            no_request(&requests),
+            "a redirected preflight answer must not be followed"
+        );
+    }
+
+    // A cross-site classic script and a cross-site frame load through
+    // op_fetch_url carry the jar's cookie of their site together with the
+    // storage-access header, like the measured cross-site heads: the cookie
+    // rides on the credentials the head is signed with, include for both.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_cross_site_script_and_frame_load_carry_the_jar_cookie() {
+        const SCRIPT: &str = "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/javascript\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const FRAME: &str = "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (address, requests) = preflight_listener(|request| {
+            if request.starts_with("GET /app.js ") {
+                SCRIPT
+            } else {
+                FRAME
+            }
+        });
+        let site = url::Url::parse(&format!("http://{address}/")).unwrap();
+        let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
+        jar.set_cookie("cdn=1; Path=/; SameSite=None; Secure", &site);
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            jar, None, true,
+        )));
+        let source = format!(
+            r#"(async () => {{
+                await new Promise((resolve, reject) => {{
+                    const script = document.createElement("script");
+                    script.src = "http://{address}/app.js";
+                    script.onload = resolve;
+                    script.onerror = () => reject(new Error("the script did not load"));
+                    document.head.appendChild(script);
+                }});
+                const frame = document.createElement("iframe");
+                frame.src = "http://{address}/frame";
+                document.body.appendChild(frame);
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                return "loaded";
+            }})()"#
+        );
+        let evaluated = rt.evaluate_for_cdp(&source, true, true).await.unwrap();
+        let value = evaluated
+            .value
+            .clone()
+            .expect(&format!("evaluation returned no value: {evaluated:?}"));
+        assert_eq!(value, serde_json::json!("loaded"));
+
+        let script = next_request(&requests);
+        assert!(script.starts_with("GET /app.js "), "{script}");
+        for line in [
+            "Cookie: cdn=1",
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Dest: script",
+            "Sec-Fetch-Storage-Access: active",
+        ] {
+            assert!(script.contains(&format!("{line}\r\n")), "{line} missing from: {script}");
+        }
+        let frame = next_request(&requests);
+        assert!(frame.starts_with("GET /frame "), "{frame}");
+        for line in [
+            "Cookie: cdn=1",
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Mode: navigate",
+            "Sec-Fetch-Dest: iframe",
+            "Sec-Fetch-Storage-Access: active",
+        ] {
+            assert!(frame.contains(&format!("{line}\r\n")), "{line} missing from: {frame}");
+        }
+    }
+
+    // A same-origin request with safelisted headers sends no preflight, on
+    // either transport.
+    async fn assert_same_origin_safe_headers_send_no_preflight(stealth: bool) {
+        let (address, requests) = preflight_listener(|_| FETCH_PLAIN);
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("http://{address}/test"));
+        rt.set_title("Test Page");
+        rt.run_page_init();
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(stealth_client_for(true));
+        }
+        let result = rt
+            .call_function_on_for_cdp(
+                &format!(
+                    r#"async () => {{
+                        const response = await fetch("http://{address}/resource", {{
+                            headers: {{"Accept": "text/html"}},
+                        }});
+                        return await response.text();
+                    }}"#
+                ),
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!("ok")),
+            "stealth={stealth}"
+        );
+        let request = next_request(&requests);
+        assert!(
+            request.starts_with("GET /resource "),
+            "stealth={stealth}: {request}"
+        );
+        assert!(
+            no_request(&requests),
+            "stealth={stealth}: a same-origin request with safe headers must not preflight"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_safe_headers_send_no_preflight() {
+        assert_same_origin_safe_headers_send_no_preflight(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_same_origin_safe_headers_send_no_preflight() {
+        assert_same_origin_safe_headers_send_no_preflight(true).await;
+    }
+
+    // A preflight answer that repeats a header line reaches the CORS check
+    // as one comma-separated value, as it does on the plain transport: the
+    // header only the first line allows is still allowed.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_preflight_answer_with_a_repeated_line_is_read_merged() {
+        const ALLOWED_ON_TWO_LINES: &str = "HTTP/1.1 204 No Content\r\n\
+             Access-Control-Allow-Origin: http://example.com\r\n\
+             Access-Control-Allow-Headers: x-requested-with\r\n\
+             Access-Control-Allow-Headers: x-other\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (address, requests) = preflight_listener(|request| {
+            if request.starts_with("OPTIONS ") {
+                ALLOWED_ON_TWO_LINES
+            } else {
+                FETCH_ALLOWED
+            }
+        });
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        let answer = rt
+            .call_function_on_for_cdp(
+                &format!(
+                    r#"async () => {{
+                        return await fetch("http://{address}/resource", {{
+                            headers: {{ "X-Requested-With": "Fetch", "X-Other": "1" }},
+                        }}).then((response) => response.text(), () => "rejected");
+                    }}"#
+                ),
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(answer, serde_json::json!("ok"));
+
+        let preflight = next_request(&requests);
+        assert!(preflight.starts_with("OPTIONS /resource "), "{preflight}");
+        let requested = preflight
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("access-control-request-headers")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("the preflight names the request headers");
+        assert!(requested.contains("x-requested-with") && requested.contains("x-other"), "{requested}");
+        assert!(next_request(&requests).starts_with("GET /resource "));
+    }
+
+    // A string body the page sends carries the content type the browser
+    // gives it, and no preflight comes before it.
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_fetch_with_a_string_body_names_its_content_type() {
+        let (address, requests) = preflight_listener(|_| FETCH_ALLOWED);
+        let mut rt = preflight_runtime(true);
+        rt.set_stealth_client(stealth_client_for(true));
+        let evaluated = rt
+            .call_function_on_for_cdp(
+                &format!(
+                    r#"async () => {{
+                        return await fetch("http://{address}/post", {{ method: "POST", body: "x" }})
+                            .then((response) => response.text(), () => "rejected");
+                    }}"#
+                ),
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let answer = evaluated
+            .value
+            .clone()
+            .expect(&format!("evaluation returned no value: {evaluated:?}"));
+        assert_eq!(answer, serde_json::json!("ok"));
+
+        let request = next_request(&requests);
+        assert!(request.starts_with("POST /post "), "{request}");
+        assert!(request.contains("\r\nContent-Type: text/plain;charset=UTF-8\r\n"), "{request}");
+        assert!(request.contains("\r\nContent-Length: 1\r\n"), "{request}");
+        assert!(no_request(&requests), "a safelisted POST sends no preflight: {request}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn denied_preflight_never_sends_the_unsafe_request() {
         let (mut rt, target, requests) = cors_preflight_runtime();

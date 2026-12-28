@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
-use crate::wire_profile::{wire_profile, WireClass, WireDestination, WireRequest};
+use crate::wire_profile::{cross_site_to_top_level, wire_profile, WireClass, WireDestination, WireRequest};
 
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -1764,11 +1764,11 @@ impl ObscuraHttpClient {
                 user_agent: &ua,
                 accept_language: &accept_language,
                 has_cookie: !cookie_header.is_empty(),
-                cross_site_to_top_level_site: request
-                    .top_level_document
-                    .as_ref()
-                    .or(request.initiator.as_ref())
-                    .is_some_and(|source| !same_site(source, &current_url)),
+                cross_site_to_top_level_site: cross_site_to_top_level(
+                    request.top_level_document.as_ref(),
+                    request.initiator.as_ref(),
+                    &current_url,
+                ),
                 caller_headers: &[],
             });
             // The profile borrows the loop's locals, so every value it owns is
