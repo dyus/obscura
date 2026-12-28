@@ -9,6 +9,8 @@ pub mod blocklist;
 pub mod stealth_platform;
 pub mod wire_profile;
 #[cfg(feature = "stealth")]
+pub mod wire_writer;
+#[cfg(feature = "stealth")]
 pub mod wreq_client;
 
 pub use client::{
@@ -32,7 +34,7 @@ pub use wire_profile::{
 };
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
-    StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
+    ScriptFetchFacts, StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
     STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT,
 };
 

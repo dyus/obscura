@@ -180,10 +180,11 @@ pub fn wire_profile<'a>(request: &WireRequest<'a>) -> WireProfile<'a> {
     let storage_access =
         request.credentials == RequestCredentials::Include && request.cross_site_to_top_level_site;
     let (sec_ch_ua, measured) = client_hints(request.user_agent);
-    let sec_ch_ua_platform = format!(
-        "\"{}\"",
-        StealthPlatform::from_user_agent(request.user_agent).ua_platform()
-    );
+    let platform = StealthPlatform::from_user_agent(request.user_agent);
+    let sec_ch_ua_platform = format!("\"{}\"", platform.ua_platform());
+    // The mobile hint follows the emulated platform by the rule upstream's
+    // own client hints use: an Android phone layout sends `?1`.
+    let sec_ch_ua_mobile = if platform.is_phone(request.user_agent) { "?1" } else { "?0" };
     // Host and connection belong to the profile on HTTP/1.1; a caller header
     // of the same name is ignored so a sender cannot lose the order or the
     // value.
@@ -256,6 +257,7 @@ pub fn wire_profile<'a>(request: &WireRequest<'a>) -> WireProfile<'a> {
             &origin,
             &sec_ch_ua,
             &sec_ch_ua_platform,
+            sec_ch_ua_mobile,
         ) {
             values.push((name, value));
         }
@@ -923,13 +925,14 @@ fn owned_value(
     origin: &Option<String>,
     sec_ch_ua: &str,
     sec_ch_ua_platform: &str,
+    sec_ch_ua_mobile: &str,
 ) -> Option<String> {
     match name {
         "host" => Some(host_header(request.url)),
         "connection" => Some(connection_value(request.class).to_string()),
         "user-agent" => Some(request.user_agent.to_string()),
         "sec-ch-ua" => Some(sec_ch_ua.to_string()),
-        "sec-ch-ua-mobile" => Some("?0".to_string()),
+        "sec-ch-ua-mobile" => Some(sec_ch_ua_mobile.to_string()),
         "sec-ch-ua-platform" => Some(sec_ch_ua_platform.to_string()),
         "accept" => Some(accept(request.class).to_string()),
         "accept-encoding" => Some("gzip, deflate, br, zstd".to_string()),

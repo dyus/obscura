@@ -27420,6 +27420,101 @@ mod tests {
         check_preflight_user_agent(true).await;
     }
 
+    // The fetch route must hand the net layer the facts the wire profile is
+    // built from: the document (the referer on the wire), the mode, the
+    // credentials mode (sec-fetch-storage-access), the script-fetch class and
+    // the caller's header spelling (HTTP/1.1 keeps it).
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_script_fetch_hands_the_facts_to_the_net_layer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = format!("http://{address}/resource");
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_string();
+                let _ = requests_tx.send(request.clone());
+                let response = if request.starts_with("OPTIONS ") {
+                    // The include fetch needs the exact origin and the
+                    // credentials flag, not a wildcard.
+                    "HTTP/1.1 204 No Content\r\n\
+                     Access-Control-Allow-Origin: http://example.com\r\n\
+                     Access-Control-Allow-Credentials: true\r\n\
+                     Access-Control-Allow-Methods: GET\r\n\
+                     Access-Control-Allow-Headers: x-requested-with\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\n\
+                     Access-Control-Allow-Origin: http://example.com\r\n\
+                     Access-Control-Allow-Credentials: true\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        // The context's private-network opt-in reaches the fetch gate through
+        // the http client (the same opt-in the preflight client uses), the
+        // stealth client carries it for the profiled transport itself.
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            ),
+        ));
+        rt.set_stealth_client(std::sync::Arc::new(
+            obscura_net::StealthHttpClient::with_proxy(
+                std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            ),
+        ));
+        // XHR hands the net layer the same facts and shares this code path;
+        // its wire is the stand's xhr-same class.
+        rt.call_function_on_for_cdp(&format!(r#"async () => {{
+            const response = await fetch({target:?}, {{
+                headers: {{"X-Requested-With": "Fetch"}},
+                credentials: "include",
+            }});
+            return await response.text();
+        }}"#), None, &[], true, true).await.unwrap();
+
+        let recv = || requests_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("wire request");
+        let _preflight_one = recv();
+        let fetch_wire = recv();
+        assert!(fetch_wire.starts_with("GET /resource "), "{fetch_wire}");
+        assert!(fetch_wire.contains("X-Requested-With: Fetch\r\n"), "{fetch_wire}");
+        assert!(!fetch_wire.contains("x-requested-with: fetch\r\n"), "{fetch_wire}");
+        assert!(fetch_wire.contains("Sec-Fetch-Mode: cors\r\n"), "{fetch_wire}");
+        assert!(fetch_wire.contains("Sec-Fetch-Site: cross-site\r\n"), "{fetch_wire}");
+        assert!(fetch_wire.contains("Sec-Fetch-Dest: empty\r\n"), "{fetch_wire}");
+        // The credentials mode include against a cross-site top-level site
+        // (the document here) puts the storage-access header on the wire.
+        assert!(fetch_wire.contains("Sec-Fetch-Storage-Access: active\r\n"), "{fetch_wire}");
+        // The document fact: the referer is the document origin with a slash.
+        assert!(fetch_wire.contains("Referer: http://example.com/\r\n"), "{fetch_wire}");
+        assert!(!fetch_wire.contains("\r\nCookie:"), "{fetch_wire}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn denied_preflight_never_sends_the_unsafe_request() {
         let (mut rt, target, requests) = cors_preflight_runtime();
@@ -28453,7 +28548,8 @@ mod tests {
     }
 
     // Fetch "append a request Origin header": a same-origin request carries
-    // Origin only when its method is neither GET nor HEAD, decided per hop.
+    // Origin only when its method is neither GET nor HEAD, decided per hop,
+    // on both transports.
     async fn assert_origin_sent_for_non_get_methods(
         mut rt: ObscuraJsRuntime,
         origin: &str,

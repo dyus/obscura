@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
+use crate::wire_profile::{wire_profile, WireClass, WireDestination, WireRequest};
 
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -1710,6 +1711,72 @@ impl ObscuraHttpClient {
 
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(&ua);
+            let accept_language = self.accept_language.read().await.clone();
+            let cookie_header = if request.sends_credentials_to(&current_url) {
+                self.cookie_jar.get_cookie_header_in_context(
+                    &current_url,
+                    same_site_context(
+                        &request,
+                        &current_url,
+                        matches!(method, Method::GET | Method::HEAD),
+                    ),
+                )
+            } else {
+                String::new()
+            };
+            // The wire profile supplies the VALUES of the request's class on
+            // the plain transport too: sec-fetch-site gains same-site through
+            // the public suffix list and the redirect-hop rule, origin and
+            // referer follow the measured rules. No claim about order: reqwest
+            // sends these in its own order. The client hints stay on the
+            // upstream formula here.
+            //
+            // The plain transport knows no top-level site, only the owning
+            // document, so that document stands in for it in
+            // sec-fetch-storage-access: a request from a third-party frame to
+            // its own site gets no header on this transport.
+            let wire_class = match request.resource_type {
+                ResourceType::Document => WireClass::TopLevelNavigation,
+                ResourceType::Font => WireClass::Subresource(WireDestination::Font),
+                ResourceType::Script => WireClass::Subresource(WireDestination::Script),
+                ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
+                ResourceType::Image => WireClass::Subresource(WireDestination::Image),
+                ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
+            };
+            let wire_profile = wire_profile(&WireRequest {
+                class: wire_class,
+                mode: request.mode,
+                credentials: request.credentials,
+                url: &current_url,
+                document: request.initiator.as_ref(),
+                method: method.as_str(),
+                previous_url: redirects.last(),
+                origin_tainted: redirect_tainted,
+                user_agent: &ua,
+                accept_language: &accept_language,
+                has_cookie: !cookie_header.is_empty(),
+                cross_site_to_top_level_site: request
+                    .initiator
+                    .as_ref()
+                    .is_some_and(|source| !same_site(source, &current_url)),
+                caller_headers: &[],
+            });
+            // The profile borrows the loop's locals, so every value it owns is
+            // copied out at once and the borrows end here. The plain
+            // transport takes only the fetch-metadata values; accept stays on
+            // request.accept() so no format is advertised that the renderer
+            // cannot decode.
+            let wire_site = wire_profile.value("sec-fetch-site").map(str::to_string);
+            let wire_mode = wire_profile.value("sec-fetch-mode").map(str::to_string);
+            let wire_user = wire_profile.value("sec-fetch-user").is_some();
+            let wire_dest = wire_profile.value("sec-fetch-dest").map(str::to_string);
+            let wire_origin = wire_profile.value("origin").map(str::to_string);
+            let wire_referer = if redirect_tainted {
+                wire_profile.value("referer").map(str::to_string)
+            } else {
+                None
+            };
+            let wire_upgrade_insecure = wire_profile.value("upgrade-insecure-requests").is_some();
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
@@ -1725,7 +1792,7 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua_platform)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
             );
-            if request.mode == RequestMode::Navigate {
+            if wire_upgrade_insecure {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
             headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
@@ -1737,45 +1804,42 @@ impl ObscuraHttpClient {
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_static(request_fetch_site(&request, &current_url, redirect_tainted)),
+                HeaderValue::from_str(
+                    wire_site.as_deref().unwrap_or_else(|| request_fetch_site(&request, &current_url, redirect_tainted)),
+                )
+                .unwrap_or_else(|_| HeaderValue::from_static("none")),
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-mode"),
-                HeaderValue::from_static(request.mode.header_value()),
+                HeaderValue::from_str(wire_mode.as_deref().unwrap_or_else(|| request.mode.header_value()))
+                    .unwrap_or_else(|_| HeaderValue::from_static(request.mode.header_value())),
             );
-            if request.mode == RequestMode::Navigate {
+            if wire_user {
                 headers.insert(HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
             }
             headers.insert(
                 HeaderName::from_static("sec-fetch-dest"),
-                HeaderValue::from_static(request.destination()),
+                HeaderValue::from_str(wire_dest.as_deref().unwrap_or_else(|| request.destination()))
+                    .unwrap_or_else(|_| HeaderValue::from_static(request.destination())),
             );
             let referer = request_referrer(referrer.as_ref(), &current_url);
-            if let Some(referer) = &referer {
+            // The profile's referer carries the taint rule (document origin
+            // with a slash on a tainted request); untainted hops keep the
+            // upstream computation, so module scripts still refer to their
+            // importing module.
+            let referer_header = wire_referer.as_deref().or(referer.as_deref());
+            if let Some(referer) = referer_header {
                 if let Ok(value) = HeaderValue::from_str(referer) {
                     headers.insert(reqwest::header::REFERER, value);
                 }
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
-            let accept_language = self.accept_language.read().await.clone();
             if let Ok(value) = HeaderValue::from_str(&accept_language) {
                 if !accept_language.is_empty() {
                     headers.insert(reqwest::header::ACCEPT_LANGUAGE, value);
                 }
             }
 
-            let cookie_header = if request.sends_credentials_to(&current_url) {
-                self.cookie_jar.get_cookie_header_in_context(
-                    &current_url,
-                    same_site_context(
-                        &request,
-                        &current_url,
-                        matches!(method, Method::GET | Method::HEAD),
-                    ),
-                )
-            } else {
-                String::new()
-            };
             tracing::debug!(
                 "Cookie header for {}: {} cookies ({} bytes)",
                 current_url.host_str().unwrap_or("?"),
@@ -1817,16 +1881,22 @@ impl ObscuraHttpClient {
                 }
             }
             // Origin is a forbidden browser request header. Keep it derived
-            // from the initiator even when callers supplied extra headers.
-            if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, Method::GET | Method::HEAD)) {
-                let value = HeaderValue::from_str(origin)
+            // from the initiator even when callers supplied extra headers. The
+            // profile's origin rule agrees with this one for the classes it
+            // covers; a class without a profile origin (a CORS module script)
+            // keeps this rule, and a redirect-tainted hop serializes to null.
+            let origin = wire_origin.or_else(|| {
+                request_origin_header(&request, &current_url, &request_origin, matches!(method, Method::GET | Method::HEAD)).map(str::to_string)
+            });
+            drop(extra_headers);
+            if let Some(origin) = origin {
+                let value = HeaderValue::from_str(&origin)
                     .map_err(|error| ObscuraNetError::Network(format!("Invalid request origin: {error}")))?;
                 headers.insert(reqwest::header::ORIGIN, value);
             } else {
                 headers.remove(reqwest::header::ORIGIN);
             }
 
-            drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.clone())
                 .headers(headers);
@@ -2811,12 +2881,26 @@ mod ssrf_tests {
             Some(b"field=unchanged".to_vec()), Arc::new(CookieJar::new())).await;
         let first = other_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(first.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
-        assert!(first.contains("sec-fetch-site: cross-site\r\n"));
+        // The plain transport classifies same host on another port as
+        // same-site (the profile's public-suffix rule, what Chromium sends);
+        // the old request_fetch_site had no same-site and sent cross-site
+        // here. The stealth transport is still on the legacy classification
+        // until its navigation class moves onto the profile.
+        let expected = if stealth { "cross-site" } else { "same-site" };
+        assert!(first.contains(&format!("sec-fetch-site: {expected}\r\n")), "{first}");
         assert!(first.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
         let returned = final_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(returned.starts_with("post "));
         assert!(returned.contains("origin: null\r\n"));
-        assert!(returned.contains("sec-fetch-site: cross-site\r\n"));
+        // The redirect rule: the site of a redirected hop is the stricter of
+        // document -> url (same-origin) and previous -> url (the same-host
+        // redirector on another port, same-site), so the return hop reports
+        // same-site on the plain transport. The stealth transport is still on
+        // the legacy redirect classification (cross-site after a
+        // cross-origin redirect) until its navigation class moves onto the
+        // profile.
+        let returned_expected = if stealth { "cross-site" } else { "same-site" };
+        assert!(returned.contains(&format!("sec-fetch-site: {returned_expected}\r\n")), "{returned}");
         assert!(returned.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
         assert!(!returned.contains("private=1"));
         assert!(returned.ends_with("\r\n\r\nfield=unchanged"));
@@ -3043,8 +3127,62 @@ mod ssrf_tests {
             .await
             .unwrap();
         let request = received.recv().await.unwrap().to_ascii_lowercase();
-        assert!(!request.contains("origin:"));
+        // The profile's font rule carries Origin even on a same-origin font
+        // (measured Chromium behavior), so the plain transport now sends it;
+        // the response still needs no CORS check (same-origin is exempt).
+        assert!(request.contains("origin:"), "{request}");
         assert!(request.contains("cookie: same=1\r\n"));
+    }
+
+    // The plain (non-stealth) transport carries the profile's fetch-metadata
+    // VALUES for its class, order aside: same-site through the public suffix
+    // list, the CORS-mode origin and the origin-only referer. Accept stays on
+    // the upstream request.accept().
+    #[tokio::test]
+    async fn scripted_fetch_on_the_plain_transport_carries_the_profile_values() {
+        let (target, mut received) = http_fixture(vec![
+            ok_response("Access-Control-Allow-Origin: http://127.0.0.1:1\r\n", "ok"),
+            ok_response("Access-Control-Allow-Origin: https://other.example\r\n", "ok"),
+        ]).await;
+        // Same host, other port: same-site per the profile's rule (the old
+        // request_fetch_site had no same-site and sent cross-site), not
+        // same-origin because the origins differ.
+        let initiator = Url::parse("http://127.0.0.1:1/page?k=navigate-top").unwrap();
+        let client = ObscuraHttpClient::with_full_options(
+            Arc::new(CookieJar::new()),
+            None,
+            true,
+        );
+        client
+            .fetch_resource_with_callbacks(
+                &target,
+                ResourceRequest::subresource(ResourceType::Fetch, &initiator),
+                None,
+            )
+            .await
+            .unwrap();
+        let request = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("sec-fetch-site: same-site\r\n"), "{request}");
+        assert!(request.contains("sec-fetch-mode: cors\r\n"), "{request}");
+        assert!(request.contains("sec-fetch-dest: empty\r\n"), "{request}");
+        assert!(request.contains("origin: http://127.0.0.1:1\r\n"), "{request}");
+        assert!(request.contains("referer: http://127.0.0.1:1/\r\n"), "{request}");
+        assert!(request.contains("accept: */*\r\n"), "{request}");
+        assert!(!request.contains("priority:"), "{request}");
+
+        // A genuinely cross-site initiator keeps cross-site.
+        let initiator = Url::parse("https://other.example/page").unwrap();
+        client
+            .fetch_resource_with_callbacks(
+                &target,
+                ResourceRequest::subresource(ResourceType::Fetch, &initiator),
+                None,
+            )
+            .await
+            .unwrap();
+        let request = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("sec-fetch-site: cross-site\r\n"), "{request}");
+        assert!(request.contains("origin: https://other.example\r\n"), "{request}");
     }
 
     #[tokio::test]

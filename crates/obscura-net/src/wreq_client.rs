@@ -26,8 +26,8 @@ use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
-    validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestCredentials, RequestInfo,
+    RequestMode, BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -62,6 +62,11 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
         })
     }
 }
+
+#[cfg(feature = "stealth")]
+use crate::wire_writer::WireHeaderWriter;
+#[cfg(feature = "stealth")]
+use crate::wire_profile::{wire_profile, WireClass, WireRequest};
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -189,6 +194,38 @@ async fn send_get_with_connection_reset_retry(
     }
 }
 
+/// The request facts the profiled sender needs beyond the header map:
+/// everything the wire profile derives the header set and order from. The
+/// obscura-js fetch route builds it for fetch()/XHR (and Runtime.evaluate);
+/// a sender that passes no facts gets its request built exactly as before.
+#[cfg(feature = "stealth")]
+#[derive(Clone, Debug)]
+pub struct ScriptFetchFacts {
+    /// `WireClass::ScriptFetch` for fetch()/XHR today.
+    pub class: WireClass,
+    pub mode: RequestMode,
+    pub credentials: RequestCredentials,
+    /// The document (initiator environment) the request belongs to, with its
+    /// full URL so the profile can build the referer: the calling realm's own
+    /// document, the frame document for a frame. `sec-fetch-site`, the
+    /// referer and the origin derive from it.
+    pub document: Option<Url>,
+    /// The URL of the response being redirected; `None` on a first hop. The
+    /// redirect loop of the fetch route tracks it, and with it the profile
+    /// applies the stricter-of site rule of redirected hops.
+    pub previous_url: Option<Url>,
+    /// Whether a cross-origin redirect has tainted the request's origin
+    /// (tracked by the fetch route's redirect loop). A tainted hop sends
+    /// `Origin: null` where it sends Origin at all and its referer is the
+    /// document origin with a slash.
+    pub origin_tainted: bool,
+    /// Whether the URL is cross-site to the top-level site, decided against
+    /// the top-level document of the frame tree. The obscura-js fetch route
+    /// walks the frame registry to the page realm for it; without a frame
+    /// tree this equals `!same_site(document, url)`.
+    pub cross_site_to_top_level_site: bool,
+}
+
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
@@ -202,6 +239,13 @@ pub struct StealthHttpClient {
     platform: StealthPlatform,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String, &'static str)>,
+    /// The emulation's default headers (user-agent, the client hints, accept,
+    /// accept-encoding, accept-language, the navigation sec-fetch-*). The
+    /// client-level insertion stays on, so a sender that builds its request
+    /// without facts gets them exactly as the emulation wrote them; a profiled
+    /// sender reads `accept-language` here while its `default_headers(false)`
+    /// switches the insertion off.
+    default_headers: wreq::header::HeaderMap,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -239,8 +283,9 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
+        let (client, default_headers) = Self::build_client(proxy_url, allow_private_network, platform);
         Self {
-            client: Self::build_client(proxy_url, allow_private_network, platform),
+            client,
             allow_private_network,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
@@ -252,6 +297,7 @@ impl StealthHttpClient {
             platform,
             user_agent: None,
             user_agent_hints: None,
+            default_headers,
         }
     }
 
@@ -259,15 +305,27 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
         platform: StealthPlatform,
-    ) -> Result<wreq::Client, ObscuraNetError> {
-        let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
+    ) -> (Result<wreq::Client, ObscuraNetError>, wreq::header::HeaderMap) {
+        let proxy = match proxy_url.map(crate::client::stealth_proxy).transpose() {
+            Ok(proxy) => proxy,
+            Err(error) => return (Err(error), wreq::header::HeaderMap::new()),
+        };
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
             .platform(platform.wreq())
             .build();
+        // Keep the emulation's default headers for the senders, then empty
+        // the client-level order map: a non-empty one would make wreq's
+        // ConfigService overwrite the per-request wire hook of every request
+        // (client/layer/config.rs). The vendored wreq-util builds no order
+        // map, so this is a guard, not a change; the TLS and HTTP/2 options
+        // of the emulation stay untouched.
+        let mut emulation = wreq::IntoEmulation::into_emulation(emulation_opts);
+        let default_headers = emulation.headers.clone();
+        emulation.orig_headers = wreq::header::OrigHeaderMap::new();
 
         let mut builder = wreq::Client::builder()
-            .emulation(emulation_opts)
+            .emulation(emulation)
             // Read a folded header line (obs-fold) as Chrome does instead of
             // failing the response. Set after `emulation()`, which overwrites
             // `http1_options`; the Chrome profile leaves them unset.
@@ -322,9 +380,12 @@ impl StealthHttpClient {
             builder = builder.proxy(proxy);
         }
 
-        builder
-            .build()
-            .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
+        (
+            builder
+                .build()
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}"))),
+            default_headers,
+        )
     }
 
     fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
@@ -413,6 +474,12 @@ impl StealthHttpClient {
         self.fetch_request(url, request, callbacks, method, body, headers).await
     }
 
+    /// Navigation and subresources. Their headers and order come from the
+    /// emulation defaults applied at the client level and the header() calls
+    /// below; the client-level order map is empty (see `build_client`), so no
+    /// wire hook runs here and the head is byte-identical to the transport
+    /// before the wire profile existed;
+    /// `navigation_head_is_unchanged_by_the_profile_work` pins it.
     async fn fetch_request(
         &self, url: &Url, request: ResourceRequest, callbacks: Option<&CallbackRegistry>,
         method: &str, mut body: Option<Vec<u8>>, mut request_headers: Option<HashMap<String, String>>,
@@ -661,7 +728,7 @@ impl StealthHttpClient {
         store_cookies: bool,
     ) -> Result<Response, ObscuraNetError> {
         let response = self.send_single_headers_with_context(
-            method, url, headers, body, cookie_context, store_cookies, 64 * 1024 * 1024,
+            method, url, headers, body, cookie_context, store_cookies, 64 * 1024 * 1024, None,
         ).await?;
         Ok(Response {
             url: url.clone(), status: response.status, headers: response.headers,
@@ -670,6 +737,19 @@ impl StealthHttpClient {
     }
 
     /// Preserve request policy and cookie handling while deferring body reads.
+    ///
+    /// With `facts` (fetch()/XHR and Runtime.evaluate) the request leaves with
+    /// the Chromium wire profile of its class: `default_headers(false)` removes
+    /// the emulation defaults together, every profile-owned header carries the
+    /// profile's value, the caller's headers keep the spelling the caller used
+    /// and sit at the measured anchor slot, and a registered
+    /// [`WireHeaderWriter`] rewrites the head at write time into the measured
+    /// order for whichever protocol the pooled connection speaks. Without
+    /// `facts` (the internal loads and any other caller) the request is built
+    /// exactly as before: the emulation defaults stay on at the client level
+    /// and no wire hook is registered, so the head is byte-identical to the
+    /// pre-profile transport. Redirects are not followed here; the caller
+    /// loops and every hop goes through its facts again.
     pub async fn send_single_headers_with_context(
         &self,
         method: &str,
@@ -679,6 +759,7 @@ impl StealthHttpClient {
         cookie_context: Option<SameSiteContext>,
         store_cookies: bool,
         max_body_bytes: usize,
+        facts: Option<&ScriptFetchFacts>,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         if is_tracker_blocked(url, self.block_trackers) {
             tracing::debug!("Blocked tracker: {}", url);
@@ -692,7 +773,26 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client()?.request(req_method, url.as_str());
+        let request = match facts {
+            Some(facts) => {
+                self.build_profiled_single(&req_method, url, headers, body, cookie_context, facts).await?
+            }
+            None => self.build_legacy_single(&req_method, url, headers, body, cookie_context).await?,
+        };
+        self.execute_single(request, url, store_cookies, max_body_bytes).await
+    }
+
+    /// Today's request build: emulation defaults from the client level, caller
+    /// and extra headers appended, no wire hook.
+    async fn build_legacy_single(
+        &self,
+        req_method: &wreq::Method,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        cookie_context: Option<SameSiteContext>,
+    ) -> Result<wreq::Request, ObscuraNetError> {
+        let mut req = self.client()?.request(req_method.clone(), url.as_str());
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -733,9 +833,119 @@ impl StealthHttpClient {
         if !body.is_empty() {
             req = req.body(body.to_vec());
         }
+        req.build().map_err(|e| ObscuraNetError::Network(e.to_string()))
+    }
 
+    /// The profiled request build: `default_headers(false)`, the profile's
+    /// values, the caller's headers at the caller's spelling, the jar's cookie,
+    /// and the wire hook that rewrites the head into the measured order.
+    async fn build_profiled_single(
+        &self,
+        req_method: &wreq::Method,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        cookie_context: Option<SameSiteContext>,
+        facts: &ScriptFetchFacts,
+    ) -> Result<wreq::Request, ObscuraNetError> {
+        let extra_headers = self.extra_headers.read().await;
+        // set_extra_headers headers are caller headers. One line per name:
+        // the caller map wins over the extras, the jar's cookie is the only
+        // cookie (a caller cookie only fills in when the jar yields none,
+        // which interception rewrites can produce).
+        let mut caller: Vec<(String, String)> = Vec::new();
+        for (name, value) in headers.iter().chain(extra_headers.iter()) {
+            if caller.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            caller.push((name.clone(), value.clone()));
+        }
+        // The maps iterate in random order and a header outside the table
+        // leaves in map order: sorted by name, one request writes the same
+        // head on every run.
+        caller.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        let header_ua = caller.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .or(self.user_agent.as_deref())
+            .unwrap_or(self.platform.user_agent())
+            .to_string();
+        let accept_language = self.default_headers.get("accept-language")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("en-US,en;q=0.9")
+            .to_string();
+        let mut cookie_value = cookie_context
+            .map(|context| self.cookie_jar.get_cookie_header_in_context(url, context))
+            .unwrap_or_default();
+        if cookie_value.is_empty() {
+            cookie_value = caller.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+        }
+        let caller_names: Vec<&str> = caller.iter().map(|(name, _)| name.as_str()).collect();
+        let wire_request = WireRequest {
+            class: facts.class,
+            mode: facts.mode,
+            credentials: facts.credentials,
+            url,
+            document: facts.document.as_ref(),
+            method: req_method.as_str(),
+            previous_url: facts.previous_url.as_ref(),
+            origin_tainted: facts.origin_tainted,
+            user_agent: &header_ua,
+            accept_language: &accept_language,
+            has_cookie: !cookie_value.is_empty(),
+            cross_site_to_top_level_site: facts.cross_site_to_top_level_site,
+            caller_headers: &caller_names,
+        };
+        let profile = wire_profile(&wire_request);
+
+        let mut req = self.client()?.request(req_method.clone(), url.as_str()).default_headers(false);
+        for (name, value) in &profile.values {
+            req = req.header(*name, value.as_str());
+        }
+        for (name, value) in &caller {
+            if name.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if !cookie_value.is_empty() {
+            req = req.header("cookie", &cookie_value);
+        }
+        if !body.is_empty() {
+            req = req.body(body.to_vec());
+        }
+        let built = req.build().map_err(|e| ObscuraNetError::Network(e.to_string()))?;
+        // Register the hook on the built request. The client-level order map
+        // is empty, so wreq's ConfigService leaves this per-request hook in
+        // place and the protocol's writer calls the matching half of it. The
+        // conversion goes through `From::from` because wreq::Request has
+        // exactly one outward From impl (into http::Request<wreq::Body>); the
+        // http crate is not a dependency of this one.
+        let mut http_request = From::from(built);
+        wreq_proto::ext::on_preserve_header(
+            &mut http_request,
+            WireHeaderWriter::new(
+                profile.order_h1.iter().map(|name| name.to_string()).collect(),
+                profile.order.iter().map(|name| name.to_string()).collect(),
+            ),
+        );
+        drop(extra_headers);
+        Ok(From::from(http_request))
+    }
+
+    /// Send one built single request and defer the bounded body read.
+    async fn execute_single(
+        &self,
+        request: wreq::Request,
+        url: &Url,
+        store_cookies: bool,
+        max_body_bytes: usize,
+    ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         let in_flight = InFlightGuard::new(&self.in_flight);
-        let resp = req.send().await.map_err(|e| {
+        let resp = self.client()?.execute(request).await.map_err(|e| {
             request_error(url, &e)
         })?;
 
@@ -786,13 +996,63 @@ mod tests {
     use url::Url;
 
     use super::{
-        StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
+        ScriptFetchFacts, StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
         tracker_blocking_enabled,
     };
-    use crate::client::{ObscuraNetError, SsrfGuardResolver};
+    use crate::client::{ObscuraNetError, RequestCredentials, RequestMode, SsrfGuardResolver};
     use crate::cookies::CookieJar;
+    use crate::cookies::SameSiteContext;
     use crate::stealth_platform::StealthPlatform;
+    use crate::wire_profile::WireClass;
     use wreq::dns::{Name, Resolve};
+
+    // The identity the signature stand hands the engine: a Chrome 159 UA, the
+    // major the measured client-hints table covers.
+    const UA_159: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36";
+    const SEC_CH_UA_159: &str = "\"Chromium\";v=\"159\", \"Not/A)Brand\";v=\"8\"";
+    const LANG: &str = "en-US,en;q=0.9";
+
+    /// One raw HTTP/1.1 listener that reads exactly one request head and
+    /// answers `ok`, like the wire fixtures above. `host` picks the loopback
+    /// address (127.0.0.1 for the page's own site, 127.0.0.2 for a genuinely
+    /// cross-site target, the way the stand distinguishes the two).
+    fn head_fixture_on(host: &str) -> (url::Url, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind(format!("{host}:0")).unwrap();
+        let url = url::Url::parse(&format!("http://{}/x", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 4096];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = Read::read(&mut socket, &mut bytes).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&bytes[..n]);
+            }
+            Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, server)
+    }
+
+    fn head_fixture() -> (url::Url, std::thread::JoinHandle<String>) {
+        head_fixture_on("127.0.0.1")
+    }
+
+    fn fetch_facts(document: &url::Url, credentials: RequestCredentials, cross_site: bool) -> ScriptFetchFacts {
+        ScriptFetchFacts {
+            class: WireClass::ScriptFetch,
+            mode: RequestMode::Cors,
+            credentials,
+            document: Some(document.clone()),
+            previous_url: None,
+            origin_tainted: false,
+            cross_site_to_top_level_site: cross_site,
+        }
+    }
+
+    fn head_lines(wire: &str) -> Vec<String> {
+        wire.trim_end().lines().skip(1).map(str::to_string).collect()
+    }
 
     #[tokio::test]
     async fn stealth_typed_dns_policy_refusals_survive_transport_wrapping() {
@@ -1145,6 +1405,7 @@ mod tests {
             platform: StealthPlatform::Windows,
             user_agent: None,
             user_agent_hints: None,
+            default_headers: wreq::header::HeaderMap::new(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
@@ -1260,4 +1521,209 @@ mod tests {
             .expect("loopback hostname must be reachable with the opt-in");
         assert_eq!(resp.status, 200);
     }
+
+    // The navigation head is pinned before the profile touches scripted
+    // fetch: navigation and subresources are not on the profile yet, so their
+    // wire must be byte-identical to the pre-profile transport. Captured on
+    // the pre-profile transport (the emulation defaults in map order, the
+    // request-set headers replacing their defaults in place, host appended
+    // last, priority present on HTTP/1.1).
+    #[tokio::test]
+    async fn navigation_head_is_unchanged_by_the_profile_work() {
+        let (url, server) = head_fixture();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+            .with_user_agent(Some(UA_159.into()));
+        client.fetch(&url).await.unwrap();
+        let wire = server.join().unwrap();
+        let authority = url.authority();
+        let expected = vec![
+            "sec-ch-ua: \"Chromium\";v=\"159\", \"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\"".to_string(),
+            "sec-ch-ua-mobile: ?0".to_string(),
+            "sec-ch-ua-platform: \"Linux\"".to_string(),
+            format!("user-agent: {UA_159}"),
+            "sec-fetch-dest: document".to_string(),
+            "sec-fetch-mode: navigate".to_string(),
+            "sec-fetch-site: none".to_string(),
+            "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7".to_string(),
+            "accept-encoding: gzip, deflate, br, zstd".to_string(),
+            "accept-language: en-US,en;q=0.9".to_string(),
+            "priority: u=0, i".to_string(),
+            "upgrade-insecure-requests: 1".to_string(),
+            "sec-fetch-user: ?1".to_string(),
+            format!("host: {authority}"),
+        ];
+        assert_eq!(head_lines(&wire), expected, "navigation head: {wire}");
+    }
+
+    // Cross-site fetch() from page script: the head equals the measured
+    // Chromium HTTP/1.1 script-fetch line by line.
+    #[tokio::test]
+    async fn cross_site_script_fetch_leaves_with_the_chromium_head() {
+        let (url, server) = head_fixture_on("127.0.0.2");
+        let document = url::Url::parse("http://127.0.0.1:1/page?k=navigate-top").unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+            .with_user_agent(Some(UA_159.into()));
+        let facts = fetch_facts(&document, RequestCredentials::SameOrigin, true);
+        let response = client
+            .send_single_headers_with_context(
+                "GET", &url, &std::collections::HashMap::new(), &[],
+                Some(SameSiteContext::CrossSite), true, 64 * 1024 * 1024, Some(&facts),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        let expected = vec![
+            format!("Host: {}", url.authority()),
+            "Connection: keep-alive".to_string(),
+            "sec-ch-ua-platform: \"Linux\"".to_string(),
+            "User-Agent: ".to_string() + UA_159,
+            format!("sec-ch-ua: {SEC_CH_UA_159}"),
+            "sec-ch-ua-mobile: ?0".to_string(),
+            "Accept: */*".to_string(),
+            "Origin: http://127.0.0.1:1".to_string(),
+            "Sec-Fetch-Site: cross-site".to_string(),
+            "Sec-Fetch-Mode: cors".to_string(),
+            "Sec-Fetch-Dest: empty".to_string(),
+            "Referer: http://127.0.0.1:1/".to_string(),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            "Accept-Language: ".to_string() + LANG,
+        ];
+        assert_eq!(head_lines(&wire), expected, "cross-site script fetch head: {wire}");
+    }
+
+    // The credentialed cross-site fetch adds `sec-fetch-storage-access:
+    // active` right after `Sec-Fetch-Dest`.
+    #[tokio::test]
+    async fn cross_site_credentialed_script_fetch_carries_storage_access() {
+        let (url, server) = head_fixture_on("127.0.0.2");
+        let document = url::Url::parse("http://127.0.0.1:1/page").unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+            .with_user_agent(Some(UA_159.into()));
+        let facts = fetch_facts(&document, RequestCredentials::Include, true);
+        let response = client
+            .send_single_headers_with_context(
+                "GET", &url, &std::collections::HashMap::new(), &[],
+                Some(SameSiteContext::CrossSite), true, 64 * 1024 * 1024, Some(&facts),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        let lines = head_lines(&wire);
+        let position = lines.iter()
+            .position(|line| line.starts_with("Sec-Fetch-Storage-Access:"))
+            .expect("storage access header missing");
+        assert_eq!(lines[position], "Sec-Fetch-Storage-Access: active");
+        assert_eq!(lines[position - 1], "Sec-Fetch-Dest: empty");
+        assert_eq!(lines[position + 1], "Referer: http://127.0.0.1:1/");
+        assert_eq!(lines.len(), 15, "storage access must add one line: {wire}");
+    }
+
+    // Same-origin fetch with a jar cookie: no Origin, the full document URL as
+    // Referer, Cookie last.
+    #[tokio::test]
+    async fn same_origin_script_fetch_sends_the_jar_cookie_last() {
+        let (url, server) = head_fixture();
+        let document = url::Url::parse(&format!("{}/page?k=navigate-top#top", url.origin().ascii_serialization())).unwrap();
+        let jar = Arc::new(CookieJar::new());
+        jar.set_cookie(&format!("session=1; Path=/"), &url);
+        let client = StealthHttpClient::with_proxy(jar, None, true)
+            .with_user_agent(Some(UA_159.into()));
+        let facts = fetch_facts(&document, RequestCredentials::SameOrigin, false);
+        let response = client
+            .send_single_headers_with_context(
+                "GET", &url, &std::collections::HashMap::new(), &[],
+                Some(SameSiteContext::SameSite), true, 64 * 1024 * 1024, Some(&facts),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        let expected = vec![
+            format!("Host: {}", url.authority()),
+            "Connection: keep-alive".to_string(),
+            "sec-ch-ua-platform: \"Linux\"".to_string(),
+            "User-Agent: ".to_string() + UA_159,
+            format!("sec-ch-ua: {SEC_CH_UA_159}"),
+            "sec-ch-ua-mobile: ?0".to_string(),
+            "Accept: */*".to_string(),
+            "Sec-Fetch-Site: same-origin".to_string(),
+            "Sec-Fetch-Mode: cors".to_string(),
+            "Sec-Fetch-Dest: empty".to_string(),
+            format!("Referer: {}/page?k=navigate-top", url.origin().ascii_serialization()),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            "Accept-Language: ".to_string() + LANG,
+            "Cookie: session=1".to_string(),
+        ];
+        assert_eq!(head_lines(&wire), expected, "same-origin script fetch head: {wire}");
+    }
+
+    // A same-origin POST carries the document origin (the Fetch rule: a
+    // method that is neither GET nor HEAD sends Origin whatever its site),
+    // in the slot after Accept, before Sec-Fetch-Site.
+    #[tokio::test]
+    async fn same_origin_post_script_fetch_carries_the_origin() {
+        let (url, server) = head_fixture();
+        let document = url::Url::parse(&format!("{}/page", url.origin().ascii_serialization())).unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+            .with_user_agent(Some(UA_159.into()));
+        let facts = fetch_facts(&document, RequestCredentials::SameOrigin, false);
+        let response = client
+            .send_single_headers_with_context(
+                "POST", &url, &std::collections::HashMap::new(), &[],
+                Some(SameSiteContext::SameSite), true, 64 * 1024 * 1024, Some(&facts),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        let expected = vec![
+            format!("Host: {}", url.authority()),
+            "Connection: keep-alive".to_string(),
+            "sec-ch-ua-platform: \"Linux\"".to_string(),
+            "User-Agent: ".to_string() + UA_159,
+            format!("sec-ch-ua: {SEC_CH_UA_159}"),
+            "sec-ch-ua-mobile: ?0".to_string(),
+            "Accept: */*".to_string(),
+            format!("Origin: {}", url.origin().ascii_serialization()),
+            "Sec-Fetch-Site: same-origin".to_string(),
+            "Sec-Fetch-Mode: cors".to_string(),
+            "Sec-Fetch-Dest: empty".to_string(),
+            format!("Referer: {}/page", url.origin().ascii_serialization()),
+            "Accept-Encoding: gzip, deflate, br, zstd".to_string(),
+            "Accept-Language: ".to_string() + LANG,
+        ];
+        assert_eq!(head_lines(&wire), expected, "same-origin POST head: {wire}");
+    }
+
+    // A caller header keeps its own spelling and takes the measured anchor
+    // slot: after sec-ch-ua-platform, before User-Agent.
+    #[tokio::test]
+    async fn script_fetch_keeps_the_caller_spelling_at_the_measured_anchor() {
+        let (url, server) = head_fixture_on("127.0.0.2");
+        let document = url::Url::parse("http://127.0.0.1:1/page").unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+            .with_user_agent(Some(UA_159.into()));
+        let facts = fetch_facts(&document, RequestCredentials::SameOrigin, true);
+        let headers = [("X-Requested-With".to_string(), "XMLHttpRequest".to_string())].into();
+        let response = client
+            .send_single_headers_with_context(
+                "GET", &url, &headers, &[],
+                Some(SameSiteContext::CrossSite), true, 64 * 1024 * 1024, Some(&facts),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let wire = server.join().unwrap();
+        let lines = head_lines(&wire);
+        let position = lines.iter()
+            .position(|line| line.starts_with("X-Requested-With:"))
+            .expect("caller header missing");
+        assert_eq!(lines[position], "X-Requested-With: XMLHttpRequest", "{wire}");
+        assert_eq!(lines[position - 1], "sec-ch-ua-platform: \"Linux\"");
+        assert_eq!(lines[position + 1], format!("User-Agent: {UA_159}"));
+        assert_eq!(lines.len(), 15, "the caller header must add one line: {wire}");
+    }
+
 }
