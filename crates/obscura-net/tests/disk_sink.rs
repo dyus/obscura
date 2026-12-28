@@ -265,7 +265,7 @@ async fn route(socket: &mut tokio::net::TcpStream, path: &str, state: &ServerSta
         // while the fixture is still writing.
         "drip" => send_pattern(socket, 4 * MIB, 10, state).await,
         // /trickle: 16 chunks 2 s apart, so the body takes ~32 s, past the
-        // 30 s client wall the sink must not inherit (KTD9).
+        // 30 s client wall the sink must not inherit.
         "trickle" => send_pattern(socket, 16 * CHUNK, 2000, state).await,
         "empty" => {
             let _ = socket

@@ -403,7 +403,7 @@ impl StealthHttpClient {
         // The client-level total timeout is a wall over the head and the
         // whole body read. Keep it for the page's own requests; the disk
         // sink uses the twin built with `total_timeout` false, because its
-        // one deadline is the job's `timeoutMs` (KTD9).
+        // one deadline is the job's `timeoutMs`.
         if total_timeout {
             builder = builder.timeout(Duration::from_secs(30));
         }
