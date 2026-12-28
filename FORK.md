@@ -60,6 +60,7 @@ One commit per change, in this order:
 | 10 | `chore: fork build, version and workflow` | `scripts/fork/`, `.github/workflows/fork.yml` |
 | 11 | `net: one function for each rule the senders repeated` | `crates/obscura-net/src/wire_profile.rs` (`wire_class_of`), `client.rs` (`redirect_taints_origin`), `cookies.rs` (`same_site_context_for`), `wreq_client.rs`, `crates/obscura-js/src/ops.rs`, `crates/obscura-net/src/disk_sink.rs` |
 | 12 | `test(net): the wire tests of the series in a file of their own` | `crates/obscura-net/src/wreq_client/wire_tests.rs` (the tests commits 3, 5, 6 and 9 added to `wreq_client.rs`, moved as they are) |
+| 13 | `net: the sink's fetch is credentials-default, and a refusal carries its body head` | `crates/obscura-net/src/disk_sink.rs` (`sink_facts`, `hop_takes_cookies`, `read_body_head`), `crates/obscura-cdp/src/domains/fork.rs` (`done_event`), tests in `crates/obscura-net/tests/disk_sink.rs` and `crates/obscura-cdp/tests/fork_fetch_to_disk.rs`, this file |
 
 The commits are additive: one new module and thin changes at the call sites, so
 a conflict after a rebase is resolved by calling the new API, never by merging
