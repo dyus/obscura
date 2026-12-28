@@ -88,7 +88,11 @@ tree around them is not, which is why nothing formats more than the new files.
   touches pass in each configuration, and the tests of this series pass:
   `cargo nextest run --release -p obscura-net --features stealth`, `-p
   obscura-cdp --features stealth`, `-p obscura-js --features stealth,render`,
-  and the same crates without features. `OBSCURA_ALLOW_PRIVATE_NETWORK` stays unset: upstream's
+  and the same crates without features. One upstream test of `obscura-js`,
+  `ops::tests::read_body_capped_rejects_oversized_streamed_body`, is red in
+  the local builder container in both profiles and green on the workflow's
+  runner (its error text is `error decoding response body`, not the cap); it
+  is not fixed here. `OBSCURA_ALLOW_PRIVATE_NETWORK` stays unset: upstream's
   tests of the private-network policy expect loopback to be refused. A test
   of this series that needs loopback turns the switch on inside the test, as
   upstream's loopback tests do (an `EnvOverride` guard in the test file;
@@ -155,9 +159,10 @@ The binary that goes through the stand is built the way a release is (below).
 - `.github/workflows/fork.yml` (`name: Fork`) runs on every push of
   `fork/main` and of tags `fork/*`. Job `audit` runs `cargo deny check`
   with the arguments of upstream's release workflow. Job `test` runs the
-  suites of the series, `-p obscura-net -p obscura-js -p obscura-cdp
-  -p obscura-browser`, with `stealth,render` and without features, the
-  private-network switch left unset. Job `build` fetches the public upstream
+  suites of the series in release, like upstream's CI runs its own,
+  `-p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser`, with
+  `stealth,render` and without features, the private-network switch left
+  unset. Job `build` fetches the public upstream
   `main` for the merge-base, computes the version, checks `--expect-tag` on a
   tag push, builds, smokes `obscura --version` and the V8 snapshot
   (`obscura fetch "data:text/html,<title>ok</title>" --eval "1+1"`, so a

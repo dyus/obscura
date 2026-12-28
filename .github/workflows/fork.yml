@@ -66,16 +66,17 @@ jobs:
           tool: nextest
           fallback: none
 
+      # In release, like every suite of upstream's CI and of FORK.md's gates.
       - name: Test the fork's suites with stealth and render
         run: |
           # The private-network opt-in stays unset: upstream's tests of the
           # private-network policy expect loopback to be refused.
-          cargo nextest run --locked --no-fail-fast --features stealth,render \
+          cargo nextest run --release --locked --no-fail-fast --features stealth,render \
             -p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser
 
       - name: Test the fork's suites without features
         run: |
-          cargo nextest run --locked --no-fail-fast \
+          cargo nextest run --release --locked --no-fail-fast \
             -p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser
           # The binary without the features builds too: FORK.md's gate
           # for every commit of the series.
