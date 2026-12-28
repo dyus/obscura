@@ -185,6 +185,16 @@ impl Response {
     }
 }
 
+/// The `OBSCURA_FETCH_MAX_BODY_BYTES` override (the fetch()/XHR cap from
+/// #581): one reader for every route that bounds a response body (the fetch
+/// route, the module script, the disk sink). `None` when the variable is
+/// unset or holds no byte count; each route keeps its own default.
+pub fn fetch_max_body_bytes_override() -> Option<usize> {
+    std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
 /// Fold one response header line into the collected header map.
 ///
 /// A plain `HashMap` insert keeps only the *last* value when a response repeats

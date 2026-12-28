@@ -9,15 +9,17 @@ pub mod blocklist;
 pub mod stealth_platform;
 pub mod wire_profile;
 #[cfg(feature = "stealth")]
+pub mod disk_sink;
+#[cfg(feature = "stealth")]
 pub mod wire_writer;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 
 pub use client::{
-    env_allows_private_network, is_forbidden_ip, reqwest_proxy, validate_proxy_url,
-    CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, RequestCredentials,
-    RequestInfo, RequestMode, ResourceRequest, ResourceType, Response, ResponseCallback,
-    SsrfGuardResolver,
+    env_allows_private_network, fetch_max_body_bytes_override, is_forbidden_ip, reqwest_proxy,
+    validate_proxy_url, CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback,
+    RequestCredentials, RequestInfo, RequestMode, ResourceRequest, ResourceType, Response,
+    ResponseCallback, SsrfGuardResolver,
 };
 pub use cookies::{
     canonical_domain, default_cookie_path, same_site, CookieInfo, CookieJar, SameSiteContext,
@@ -32,6 +34,11 @@ pub use stealth_platform::StealthPlatform;
 pub use wire_profile::{
     cross_site_to_top_level, h1_header_name, wire_profile, WireClass, WireDestination, WireProfile,
     WireRequest,
+};
+#[cfg(feature = "stealth")]
+pub use disk_sink::{
+    resolve_sink_path, run_sink_job, CancelReceiver, SinkJobSpec, SinkOutcome, SinkPathError,
+    SinkStatus,
 };
 #[cfg(feature = "stealth")]
 pub use wreq_client::{

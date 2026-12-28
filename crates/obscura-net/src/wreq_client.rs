@@ -272,6 +272,13 @@ pub struct StealthHttpClient {
     /// sender reads `accept-language` here while its `default_headers(false)`
     /// switches the insertion off.
     default_headers: wreq::header::HeaderMap,
+    /// The same transport without the client-level total timeout, built
+    /// alongside `client`. The disk sink holds its one total deadline itself
+    /// (`tokio::time::timeout` around request and write); the client-level
+    /// 30 s would silently cap every job at that wall, and a wreq-level
+    /// timeout is two-phase (separate counts to the head and over the whole
+    /// body), so the sink's requests go out with no wreq deadline at all.
+    no_timeout_client: Result<wreq::Client, ObscuraNetError>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -280,6 +287,23 @@ pub struct StealthResponseHeaders {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: futures_util::future::BoxFuture<'static, Result<Vec<u8>, ObscuraNetError>>,
+}
+
+/// The head of one single request whose body nobody has read yet. Dropping
+/// it (the in-flight guard and the raw response with it) closes the request:
+/// the socket of an unread body is shut down, which is how a streaming
+/// sender aborts a download it no longer wants.
+#[cfg(feature = "stealth")]
+pub struct StealthStreamHead {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    /// The URL the response came from, after this hop's redirect decision.
+    pub url: Url,
+    pub response: wreq::Response,
+    /// Held for its Drop, never read: the request stays counted in
+    /// `in_flight` until the caller drops the head or the body.
+    #[allow(dead_code)]
+    in_flight: InFlightGuard,
 }
 
 #[cfg(feature = "stealth")]
@@ -309,9 +333,11 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
-        let (client, default_headers) = Self::build_client(proxy_url, allow_private_network, platform);
+        let (client, default_headers) = Self::build_client(proxy_url, allow_private_network, platform, true);
+        let (no_timeout_client, _) = Self::build_client(proxy_url, allow_private_network, platform, false);
         Self {
             client,
+            no_timeout_client,
             allow_private_network,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
@@ -331,6 +357,7 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
         platform: StealthPlatform,
+        total_timeout: bool,
     ) -> (Result<wreq::Client, ObscuraNetError>, wreq::header::HeaderMap) {
         let proxy = match proxy_url.map(crate::client::stealth_proxy).transpose() {
             Ok(proxy) => proxy,
@@ -359,8 +386,15 @@ impl StealthHttpClient {
                 wreq::http1::Http1Options::builder()
                     .allow_obsolete_multiline_headers_in_responses(true)
                     .build(),
-            )
-            .timeout(Duration::from_secs(30))
+            );
+        // The client-level total timeout is a wall over the head and the
+        // whole body read. Keep it for the page's own requests; the disk
+        // sink uses the twin built with `total_timeout` false, because its
+        // one deadline is the job's `timeoutMs` (KTD9).
+        if total_timeout {
+            builder = builder.timeout(Duration::from_secs(30));
+        }
+        builder = builder
             // SSRF guard: reject hostnames that resolve to a private/loopback
             // IP. Use the same opt-in as the `validate_url` calls below so
             // `--allow-private-network` reaches this transport (#793); the
@@ -416,6 +450,13 @@ impl StealthHttpClient {
 
     fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
         self.client.as_ref().map_err(Clone::clone)
+    }
+
+    /// The twin transport without the client-level total timeout; see the
+    /// field comment. It shares the jar, the identity and the profile with
+    /// `client`, only the pool is its own.
+    fn no_timeout_client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        self.no_timeout_client.as_ref().map_err(Clone::clone)
     }
 
     /// The OS family the emulation profile claims.
@@ -1090,6 +1131,70 @@ impl StealthHttpClient {
         *self.extra_headers.write().await = headers;
     }
 
+    /// The client's own private-network opt-in (the flag of the context that
+    /// built it); env `OBSCURA_ALLOW_PRIVATE_NETWORK` applies on top at every
+    /// check, as everywhere else in this client.
+    pub fn allow_private_network(&self) -> bool {
+        self.allow_private_network
+    }
+
+    /// One profiled single request whose body is still unread, for senders
+    /// that stream the body themselves (the disk sink). The head and the raw
+    /// response go back without any body read here, so a large body never
+    /// collects in this client; the in-flight guard travels with the head,
+    /// keeping the request counted until the caller drops it. Redirects are
+    /// not followed; the caller loops and every hop goes through its facts
+    /// again, exactly as in [`Self::send_single_headers_with_context`].
+    pub async fn send_single_streaming_with_context(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        cookie_context: Option<SameSiteContext>,
+        store_cookies: bool,
+        facts: &WireFacts,
+    ) -> Result<StealthStreamHead, ObscuraNetError> {
+        if is_tracker_blocked(url, self.block_trackers) {
+            tracing::debug!("Blocked tracker: {}", url);
+            return Err(ObscuraNetError::Blocked(format!("Blocked tracker: {url}")));
+        }
+        let req_method = method
+            .parse::<wreq::Method>()
+            .map_err(|e| ObscuraNetError::Network(format!("invalid method '{method}': {e}")))?;
+        let request = self
+            .build_profiled_single(&req_method, url, headers, body, cookie_context, facts)
+            .await?;
+        let in_flight = InFlightGuard::new(&self.in_flight);
+        // The no-timeout twin: the streaming caller (the disk sink) holds
+        // the one total deadline itself.
+        let resp = self
+            .no_timeout_client()?
+            .execute(request)
+            .await
+            .map_err(|e| request_error(url, &e))?;
+        let status = resp.status();
+        if store_cookies {
+            for val in resp.headers().get_all("set-cookie") {
+                if let Ok(s) = val.to_str() {
+                    self.cookie_jar.set_cookie(s, url);
+                }
+            }
+        }
+        let response_headers: HashMap<String, String> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        Ok(StealthStreamHead {
+            status: status.as_u16(),
+            headers: response_headers,
+            url: url.clone(),
+            response: resp,
+            in_flight,
+        })
+    }
+
     pub fn active_requests(&self) -> u32 {
         self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1529,6 +1634,7 @@ mod tests {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
+            no_timeout_client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,

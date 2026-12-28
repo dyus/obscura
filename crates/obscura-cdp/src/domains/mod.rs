@@ -10,6 +10,8 @@ pub mod lp;
 pub mod network;
 pub mod page;
 pub mod pdf;
+#[cfg(feature = "stealth")]
+pub mod fork;
 pub mod runtime;
 pub mod storage;
 pub mod target;
