@@ -1005,6 +1005,16 @@ pub fn same_site_context_under(
     }
 }
 
+/// The context a request owned by `document` and aimed at `url` sends its
+/// jar cookies in.
+pub fn same_site_context_for(document: Option<&Url>, url: &Url) -> SameSiteContext {
+    if document.is_some_and(|document| same_site(document, url)) {
+        SameSiteContext::SameSite
+    } else {
+        SameSiteContext::CrossSite
+    }
+}
+
 // RFC 6265 5.1.4 default-path: the path a cookie is scoped to when its
 // Set-Cookie carries no Path attribute. It is the request URI's directory — the
 // path up to but not including the right-most '/' — NOT the full request path.

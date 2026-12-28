@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
-use crate::wire_profile::{cross_site_to_top_level, wire_profile, WireClass, WireDestination, WireRequest};
+use crate::wire_profile::{cross_site_to_top_level, wire_class_of, wire_profile, WireRequest};
 
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -368,10 +368,7 @@ impl ResourceRequest {
             // OBSCURA_FETCH_MAX_BODY_BYTES (the fetch()/XHR override from #581)
             // also raises this cap: a large SPA bundle otherwise dies silently
             // at 32 MiB while fetch() of the same URL succeeds (#849).
-            max_response_bytes: std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(32 * 1024 * 1024),
+            max_response_bytes: fetch_max_body_bytes_override().unwrap_or(32 * 1024 * 1024),
         }
     }
 
@@ -465,16 +462,17 @@ pub(crate) fn serialized_request_origin(
         .unwrap_or_else(|| "null".to_string())
 }
 
-pub(crate) fn redirect_taints_origin(
-    request: &ResourceRequest,
+/// Fetch's origin-taint rule: a response whose origin differs from the
+/// initiator's redirected to a URL of another origin. Every later hop of such
+/// a chain is tainted: it sends `Origin: null` where it sends Origin at all,
+/// and its referer is the document origin with a slash.
+pub fn redirect_taints_origin(
+    initiator: Option<&Url>,
     current: &Url,
     next: &Url,
 ) -> bool {
     current.origin() != next.origin()
-        && request
-            .initiator
-            .as_ref()
-            .is_none_or(|initiator| initiator.origin() != current.origin())
+        && initiator.is_none_or(|initiator| initiator.origin() != current.origin())
 }
 
 pub(crate) fn validate_request_mode(
@@ -1748,14 +1746,7 @@ impl ObscuraHttpClient {
             // document, so that document stands in for it in
             // sec-fetch-storage-access: a request from a third-party frame to
             // its own site gets no header on this transport.
-            let wire_class = match request.resource_type {
-                ResourceType::Document => WireClass::TopLevelNavigation,
-                ResourceType::Font => WireClass::Subresource(WireDestination::Font),
-                ResourceType::Script => WireClass::Subresource(WireDestination::Script),
-                ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
-                ResourceType::Image => WireClass::Subresource(WireDestination::Image),
-                ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
-            };
+            let wire_class = wire_class_of(request.resource_type);
             let wire_profile = wire_profile(&WireRequest {
                 class: wire_class,
                 mode: request.mode,
@@ -1974,7 +1965,7 @@ impl ObscuraHttpClient {
                     referrer = referer.as_deref().map(Url::parse).transpose()
                         .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
                     redirect_tainted |=
-                        redirect_taints_origin(&request, &current_url, &next_url);
+                        redirect_taints_origin(request.initiator.as_ref(), &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
                         if let Some(headers) = request_headers.as_mut() {
                             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));

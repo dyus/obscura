@@ -34,7 +34,7 @@ use crate::client::{
     RequestMode, BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
-use crate::cookies::{CookieJar, SameSiteContext, same_site};
+use crate::cookies::{CookieJar, SameSiteContext, same_site_context_for};
 
 /// The wreq half of [`SsrfGuardResolver`]. `validate_url` only inspects the
 /// host *string*, so on its own it lets a public name that resolves inward
@@ -70,7 +70,9 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
 #[cfg(feature = "stealth")]
 use crate::wire_writer::WireHeaderWriter;
 #[cfg(feature = "stealth")]
-use crate::wire_profile::{cross_site_to_top_level, wire_profile, WireClass, WireDestination, WireRequest};
+use crate::wire_profile::{
+    cross_site_to_top_level, wire_class_of, wire_profile, WireClass, WireRequest,
+};
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -192,17 +194,12 @@ async fn read_wreq_body_into(
     Ok(())
 }
 
+/// The caller headers leave in one deterministic order: the maps iterate in
+/// random order and a header outside the table leaves in map order, so the
+/// list is sorted by name and one request writes the same head on every run.
 #[cfg(feature = "stealth")]
-fn wire_class_of(resource_type: crate::client::ResourceType) -> WireClass {
-    use crate::client::ResourceType;
-    match resource_type {
-        ResourceType::Document => WireClass::TopLevelNavigation,
-        ResourceType::Font => WireClass::Subresource(WireDestination::Font),
-        ResourceType::Script => WireClass::Subresource(WireDestination::Script),
-        ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
-        ResourceType::Image => WireClass::Subresource(WireDestination::Image),
-        ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
-    }
+fn sort_caller_headers(caller: &mut Vec<(String, String)>) {
+    caller.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
 }
 
 /// Build the request and register the wire hook on it. The client-level
@@ -617,10 +614,6 @@ impl StealthHttpClient {
                 .filter(|(name, _)| !name.eq_ignore_ascii_case("origin"))
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
-            // The maps iterate in random order and a header outside the table
-            // leaves in map order: sorted by name, one request writes the same
-            // head on every run.
-            caller.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
             if body.is_some() {
                 if method == wreq::Method::POST && !caller.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
                     caller.push(("content-type".into(), "application/x-www-form-urlencoded".into()));
@@ -649,8 +642,8 @@ impl StealthHttpClient {
             };
             if let Some(referer) = &hop_referer {
                 caller.push(("referer".into(), referer.clone()));
-                caller.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
             }
+            sort_caller_headers(&mut caller);
             let facts = WireFacts {
                 class: wire_class,
                 mode: request.mode,
@@ -715,11 +708,7 @@ impl StealthHttpClient {
             )?;
 
             if request.sends_credentials_to(&current_url) {
-                for val in resp.headers().get_all("set-cookie") {
-                    if let Ok(s) = val.to_str() {
-                        self.cookie_jar.set_cookie(s, &current_url);
-                    }
-                }
+                self.store_response_cookies(resp.headers(), &current_url);
             }
 
             let mut response_headers: HashMap<String, String> = HashMap::new();
@@ -744,7 +733,7 @@ impl StealthHttpClient {
                     referrer = tracked_referer.as_deref().map(Url::parse).transpose()
                         .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
                     redirect_tainted |=
-                        redirect_taints_origin(&request, &current_url, &next_url);
+                        redirect_taints_origin(request.initiator.as_ref(), &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
                         if let Some(headers) = request_headers.as_mut() {
                             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
@@ -1087,15 +1076,23 @@ impl StealthHttpClient {
             }
             caller.push((name.clone(), value.clone()));
         }
-        // The maps iterate in random order and a header outside the table
-        // leaves in map order: sorted by name, one request writes the same
-        // head on every run.
-        caller.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        sort_caller_headers(&mut caller);
         drop(extra_headers);
         let (builder, writer) = self
             .profiled_hop(req_method, url, &caller, body, cookie_context, facts)
             .await?;
         finalize_profiled_hop(builder, &writer)
+    }
+
+    /// Store the response's Set-Cookie headers into the page jar. Whether a
+    /// response may store at all (the credentials mode, a caller's explicit
+    /// flag) is each sender's own guard outside this call.
+    fn store_response_cookies(&self, headers: &wreq::header::HeaderMap, url: &Url) {
+        for val in headers.get_all("set-cookie") {
+            if let Ok(s) = val.to_str() {
+                self.cookie_jar.set_cookie(s, url);
+            }
+        }
     }
 
     /// Send one built single request and defer the bounded body read. With
@@ -1117,11 +1114,7 @@ impl StealthHttpClient {
 
         let status = resp.status();
         if store_cookies {
-            for val in resp.headers().get_all("set-cookie") {
-                if let Ok(s) = val.to_str() {
-                    self.cookie_jar.set_cookie(s, url);
-                }
-            }
+            self.store_response_cookies(resp.headers(), url);
         }
         let mut response_headers: HashMap<String, String> = HashMap::new();
         for (k, v) in resp.headers().iter() {
@@ -1194,12 +1187,7 @@ impl StealthHttpClient {
         // The jar's same-site rule compares http against http (and https
         // against https), so the context rides on the converted URL, not on
         // the ws spelling.
-        let cookie_context =
-            if document.is_some_and(|document| same_site(document, &request_url)) {
-                SameSiteContext::SameSite
-            } else {
-                SameSiteContext::CrossSite
-            };
+        let cookie_context = same_site_context_for(document, &request_url);
         let headers: HashMap<String, String> = HashMap::from([
             ("origin".to_string(), origin),
             ("sec-websocket-key".to_string(), key.to_string()),
@@ -1260,11 +1248,7 @@ impl StealthHttpClient {
         // Stored under the converted URL, like the lookup above: the jar's
         // secure-context rule knows http and https, not wss, and a `Secure`
         // or `__Secure-` cookie of the handshake answer must survive it.
-        for val in response.headers().get_all("set-cookie") {
-            if let Ok(s) = val.to_str() {
-                self.cookie_jar.set_cookie(s, &request_url);
-            }
-        }
+        self.store_response_cookies(response.headers(), &request_url);
         response.upgrade().await.map_err(|e| {
             ObscuraNetError::Network(format!("WebSocket upgrade failed: {}", error_chain(&e)))
         })
@@ -1318,11 +1302,7 @@ impl StealthHttpClient {
             .map_err(|e| request_error(url, &e))?;
         let status = resp.status();
         if store_cookies {
-            for val in resp.headers().get_all("set-cookie") {
-                if let Ok(s) = val.to_str() {
-                    self.cookie_jar.set_cookie(s, url);
-                }
-            }
+            self.store_response_cookies(resp.headers(), url);
         }
         let response_headers: HashMap<String, String> = resp
             .headers()

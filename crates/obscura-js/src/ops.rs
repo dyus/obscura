@@ -15,11 +15,12 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
-use obscura_net::{WireDestination, WireFacts};
+use obscura_net::{redirect_taints_origin, WireDestination, WireFacts};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    cross_site_to_top_level, same_site, wire_profile, CallbackRegistry, CookieJar,
+    cross_site_to_top_level, same_site, wire_class_of, wire_profile, CallbackRegistry,
+    CookieJar,
     ObscuraHttpClient, RequestCredentials, RequestInfo, RequestMode, ResourceType, Response,
     SameSiteContext, WireClass, WireRequest,
 };
@@ -1306,10 +1307,7 @@ mod retained_body_tests {
 /// whether a body is *cached*) because real page fetches can be large.
 /// Configurable via `OBSCURA_FETCH_MAX_BODY_BYTES`.
 fn fetch_max_body_bytes() -> usize {
-    std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100 * 1024 * 1024)
+    obscura_net::fetch_max_body_bytes_override().unwrap_or(100 * 1024 * 1024)
 }
 
 /// Read a response body into memory, refusing bodies larger than `max` bytes —
@@ -4997,6 +4995,14 @@ fn request_origin(request_url: &str) -> Option<String> {
         .map(|url| url.origin().ascii_serialization())
 }
 
+fn request_credentials_of(credentials: FetchCredentials) -> RequestCredentials {
+    match credentials {
+        FetchCredentials::Omit => RequestCredentials::Omit,
+        FetchCredentials::Include => RequestCredentials::Include,
+        FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+    }
+}
+
 /// Fetch "append a request `Origin` header": cross-origin requests and any
 /// request whose method is neither GET nor HEAD carry the requester's origin.
 fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
@@ -6180,11 +6186,7 @@ async fn fetch_url_inner(
         let preflight_top_document = url::Url::parse(&top_document)
             .ok()
             .or_else(|| preflight_document.clone());
-        let preflight_credentials = match credentials {
-            FetchCredentials::Omit => RequestCredentials::Omit,
-            FetchCredentials::Include => RequestCredentials::Include,
-            FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
-        };
+        let preflight_credentials = request_credentials_of(credentials);
         let access_control_request_headers = unsafe_header_names.join(",");
 
         let preflight: (u16, HashMap<String, String>);
@@ -6780,16 +6782,9 @@ async fn stealth_fetch_all(
     };
     let wire_class = match resource_type {
         // op_fetch_url reaches a Document destination only for a frame load
-        // (_loadIframeSrc in bootstrap.js); a top-level navigation never
-        // passes through here.
+        // (_loadIframeSrc in bootstrap.js), never as a top-level navigation.
         ResourceType::Document => WireClass::IframeNavigation,
-        ResourceType::Script => WireClass::Subresource(WireDestination::Script),
-        ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
-        // Images and fonts load through the render-resource route today; the
-        // classes are theirs should one ever come through here.
-        ResourceType::Image => WireClass::Subresource(WireDestination::Image),
-        ResourceType::Font => WireClass::Subresource(WireDestination::Font),
-        ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
+        other => wire_class_of(other),
     };
     let wire_mode = match wire_class {
         WireClass::IframeNavigation => RequestMode::Navigate,
@@ -6811,11 +6806,7 @@ async fn stealth_fetch_all(
         WireClass::IframeNavigation
         | WireClass::Subresource(WireDestination::Script)
         | WireClass::Subresource(WireDestination::Style) => RequestCredentials::Include,
-        _ => match credentials {
-            FetchCredentials::Omit => RequestCredentials::Omit,
-            FetchCredentials::Include => RequestCredentials::Include,
-            FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
-        },
+        _ => request_credentials_of(credentials),
     };
 
     let response = loop {
@@ -6977,13 +6968,7 @@ async fn stealth_fetch_all(
         if let Some(body) = overrides.body {
             current_body = body;
         }
-        // Fetch's origin-taint rule: a response whose origin differs from the
-        // document's origin redirected to a URL of another origin. A tainted
-        // hop sends Origin: null where it sends Origin at all.
-        origin_tainted |= document
-            .as_ref()
-            .is_none_or(|source| source.origin() != parsed_current.origin())
-            && next_url.origin() != parsed_current.origin();
+        origin_tainted |= redirect_taints_origin(document.as_ref(), &parsed_current, &next_url);
         redirected_from.push(parsed_current);
     };
 

@@ -20,8 +20,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use url::Url;
 
-use crate::client::{validate_url, RequestCredentials, RequestMode};
-use crate::cookies::{same_site, SameSiteContext};
+use crate::client::{redirect_taints_origin, validate_url, RequestCredentials, RequestMode};
+use crate::cookies::same_site_context_for;
 use crate::wire_profile::WireClass;
 use crate::wreq_client::{StealthHttpClient, WireFacts};
 
@@ -400,15 +400,7 @@ async fn stream_to_file(
             origin_tainted,
             browser_started: false,
         };
-        let cookie_context = if spec
-            .document
-            .as_ref()
-            .is_some_and(|document| same_site(document, &current))
-        {
-            SameSiteContext::SameSite
-        } else {
-            SameSiteContext::CrossSite
-        };
+        let cookie_context = same_site_context_for(spec.document.as_ref(), &current);
         let head = match client
             .send_single_streaming_with_context(
                 "GET",
@@ -447,11 +439,7 @@ async fn stream_to_file(
             }
             // The fetch route's origin-taint rule: a cross-origin response
             // redirecting into another origin taints every later hop.
-            origin_tainted |= spec
-                .document
-                .as_ref()
-                .is_none_or(|document| document.origin() != current.origin())
-                && next.origin() != current.origin();
+            origin_tainted |= redirect_taints_origin(spec.document.as_ref(), &current, &next);
             previous = Some(current);
             current = next;
             continue;
