@@ -52,7 +52,7 @@ One commit per change, in this order:
 | 2 | `net: wire profile, one table of request signatures per request class` | `crates/obscura-net/src/wire_profile.rs`, its test |
 | 3 | `net: script fetch and XHR leave with the Chromium signature` | `crates/obscura-net/src/wire_writer.rs`, `wreq_client.rs`, `client.rs`, `crates/obscura-net/Cargo.toml` (a direct `wreq-proto` dependency, `Cargo.lock` gains that one edge), `crates/obscura-js/js/bootstrap.js`, `crates/obscura-js/src/ops.rs` |
 | 4 | `fix(js): a layout miss taken after its load was applied loads nothing` | `crates/obscura-js/src/runtime.rs` (`take_render_resource_requests`), its test |
-| 5 | `net: navigation and subresources leave in Chromium's order` | `wreq_client.rs`, `client.rs` |
+| 5 | `net: navigation and subresources leave in Chromium's order` | `crates/obscura-net/src/wreq_client.rs` (`fetch_request`, `WireFacts`), `crates/obscura-net/src/client.rs` (`ResourceRequest.top_level_document`), `crates/obscura-net/src/wire_profile.rs` (`sec-fetch-user`, `content-length` slots), `crates/obscura-js/src/ops.rs` (the frame routes of `stealth_fetch_all`), `crates/obscura-js/src/module_loader.rs`, `crates/obscura-browser/src/page.rs` (the script and frame-script senders) |
 | 6 | `net: preflight goes through the stealth client` | `ops.rs`, `wreq_client.rs`, `client.rs` |
 | 7 | `cdp: Fork.fetchToDisk writes a response body to a file` | `obscura-cdp/src/domains/fork.rs`, `obscura-net/src/disk_sink.rs` |
 | 8 | `js: WebSocket for the page, handshake through the stealth client` | `obscura-js`, `wreq_client.rs` |
@@ -64,8 +64,7 @@ text. The places upstream edits most, and where a rebase conflicts first:
 `send_single_headers_with_context`, `fetch_request` and the body-reading helpers
 in `crates/obscura-net/src/wreq_client.rs`; the header helpers in
 `crates/obscura-net/src/client.rs`; the fetch and preflight routes in
-`crates/obscura-js/src/ops.rs`; `take_render_resource_requests` in
-`crates/obscura-js/src/runtime.rs`; the script senders in
+`crates/obscura-js/src/ops.rs`; the script senders in
 `crates/obscura-browser/src/page.rs`; the `WebSocket` class in
 `crates/obscura-js/js/bootstrap.js`; `dispatch.rs` and `server.rs` in
 `crates/obscura-cdp`; the test registry `crates/obscura-cdp/tests/integration.rs`.

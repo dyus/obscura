@@ -440,7 +440,8 @@ async function __fetchDynClassicScript(task) {
     body = _decodeDataScriptUrl(task.url);
   } else {
     const raw = await __obscuraCore.ops.op_fetch_url(
-      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
+      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin",
+      _fetchDestination("Script")
     );
     const parsed = JSON.parse(raw);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
@@ -674,7 +675,7 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
   }
   seen.add(url);
   const raw = await __obscuraCore.ops.op_fetch_url(
-    url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
+    url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", _fetchDestination("Stylesheet")
   );
   const parsed = JSON.parse(raw);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
@@ -840,6 +841,16 @@ const _formValues = globalThis._formValues;
 const _formChecked = globalThis._formChecked;
 const _formIndeterminate = globalThis._formIndeterminate;
 const _domParse = (cmd, a1, a2) => { try { return JSON.parse(_dom(cmd, a1, a2)); } catch { return null; } };
+// The calling realm's document URL and frame id ride with every fetch
+// destination: the op cannot tell which realm called, and a request is signed
+// against its realm's document (referer, sec-fetch-site) while
+// sec-fetch-storage-access is decided against the top-level document the op
+// finds from the frame id.
+const _fetchDestination = (destination) => ({
+  destination,
+  document_url: _domParse("document_url") || "",
+  frame_id: _realmFrameId,
+});
 // Tree walks read a node's links and text once per node. For a node index
 // these go to typed ops; anything else (a shim's id) keeps the command path
 // and its string coercion.
@@ -6491,7 +6502,7 @@ class Element extends Node {
         })
       : __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
-      'no-cors', submission ? 'include' : 'same-origin', 'Document'
+      'no-cors', submission ? 'include' : 'same-origin', _fetchDestination('Document')
     );
     load.then(raw => {
       if (el._iframeRequest !== request) return;
@@ -10261,7 +10272,8 @@ function _formDataToMultipart(fd) {
 }
 
 // Coerce a fetch()/XHR body into the bytes op_fetch_url expects, attaching a
-// Content-Type header for body types that need one (FormData, URLSearchParams).
+// Content-Type header for body types that need one (FormData, URLSearchParams,
+// a Blob with a type, and a string body: text/plain;charset=UTF-8).
 function _serializeBody(initBody, headers, synthesizeContentType = true) {
   if (initBody == null || initBody === '') return new Uint8Array(0);
   if (initBody instanceof FormData) {
@@ -10286,6 +10298,12 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
   }
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(initBody) && initBody.buffer instanceof ArrayBuffer) {
     return new Uint8Array(initBody.buffer, initBody.byteOffset, initBody.byteLength);
+  }
+  // A string body leaves with text/plain;charset=UTF-8 unless the caller set
+  // a Content-Type: the Fetch algorithm adds it, and Chromium sends it
+  // (measured on 159). Anything else is a string too, the way WebIDL coerces it.
+  if (synthesizeContentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'text/plain;charset=UTF-8';
   }
   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
 }
@@ -10367,16 +10385,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   };
   let raw;
   try {
-    // The realm's own document URL and frame id ride with the destination: a
-    // frame's fetch is signed with the frame document (referer, sec-fetch-site)
-    // and the storage-access decision runs against the top-level document,
-    // which the op derives from the frame id. The pageOrigin above is already
-    // realm-aware; these two carry the full facts.
-    const destinationOptions = {
-      destination: resourceType,
-      document_url: _domParse("document_url") || "",
-      frame_id: _realmFrameId,
-    };
+    const destinationOptions = _fetchDestination(resourceType);
     if (signal) destinationOptions.cancel_rid = cancelRid;
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
       destinationOptions);

@@ -14,7 +14,7 @@ use deno_core::v8;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
-use obscura_net::{ScriptFetchFacts, WireClass};
+use obscura_net::{WireClass, WireDestination, WireFacts};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
@@ -6566,9 +6566,10 @@ fn fetch_response(
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
 /// handling lives inside StealthHttpClient::send_single, which shares the
 /// context jar. Request identity and destination survive transport selection.
-/// The fetch()/XHR hops carry the request's facts to the sender, which builds
-/// the request from the wire profile; the other destinations pass no facts
-/// and their request is built as before. The caller's header spelling is
+/// Every hop carries the request's facts to the sender, which builds the
+/// request from the wire profile of its class: fetch()/XHR as ScriptFetch,
+/// a frame load as IframeNavigation, the frame's classic scripts and
+/// stylesheets as their subresource classes. The caller's header spelling is
 /// preserved for the wire: the profile's HTTP/1.1 view emits the names as the
 /// caller wrote them.
 #[cfg(feature = "stealth")]
@@ -6612,26 +6613,53 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
-    let mut script_redirect_site = "same-origin";
-    // The initiator environment of this request, and the top-level document
-    // of its frame tree: sec-fetch-site, the referer and the origin are
-    // computed against the realm document, sec-fetch-storage-access against
-    // the top-level document (see ScriptFetchFacts).
     let document = url::Url::parse(&document_url).ok().or_else(|| cookie_initiator.clone());
     let top_document = url::Url::parse(&top_document_url).ok().or_else(|| document.clone());
-    // fetch()/XHR go through the wire profile; the other destinations pass
-    // no facts.
-    let on_profile = matches!(resource_type, ResourceType::Xhr | ResourceType::Fetch);
-    let wire_mode = match mode.as_str() {
-        "no-cors" => RequestMode::NoCors,
-        "same-origin" => RequestMode::SameOrigin,
-        "navigate" => RequestMode::Navigate,
-        _ => RequestMode::Cors,
+    // A script of an initial about:blank or srcdoc document is signed against
+    // its creator's document, the referrer source a browser uses for it too
+    // (issue #40): upstream's resolution of the script document.
+    let document = match (&document, &script_document) {
+        (Some(realm), Some(creator)) if realm.scheme() == "about" => Some(creator.clone()),
+        _ => document,
     };
-    let wire_credentials = match credentials {
-        FetchCredentials::Omit => RequestCredentials::Omit,
-        FetchCredentials::Include => RequestCredentials::Include,
-        FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+    let wire_class = match resource_type {
+        // op_fetch_url reaches a Document destination only for a frame load
+        // (_loadIframeSrc in bootstrap.js); a top-level navigation never
+        // passes through here.
+        ResourceType::Document => WireClass::IframeNavigation,
+        ResourceType::Script => WireClass::Subresource(WireDestination::Script),
+        ResourceType::Stylesheet => WireClass::Subresource(WireDestination::Style),
+        // Images and fonts load through the render-resource route today; the
+        // classes are theirs should one ever come through here.
+        ResourceType::Image => WireClass::Subresource(WireDestination::Image),
+        ResourceType::Font => WireClass::Subresource(WireDestination::Font),
+        ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => WireClass::ScriptFetch,
+    };
+    let wire_mode = match wire_class {
+        WireClass::IframeNavigation => RequestMode::Navigate,
+        _ => match mode.as_str() {
+            "no-cors" => RequestMode::NoCors,
+            "same-origin" => RequestMode::SameOrigin,
+            "navigate" => RequestMode::Navigate,
+            _ => RequestMode::Cors,
+        },
+    };
+    let wire_credentials = match wire_class {
+        // A classic script or stylesheet load carries credentials include
+        // (what ResourceRequest::subresource builds for these classes and
+        // what the measured subresource heads show: the same-origin script
+        // carries the page jar's cookie), and a frame navigation carries
+        // them because every navigation does. bootstrap passes
+        // 'same-origin' for the first two, a string from before the profile
+        // existed.
+        WireClass::IframeNavigation
+        | WireClass::Subresource(WireDestination::Script)
+        | WireClass::Subresource(WireDestination::Style) => RequestCredentials::Include,
+        _ => match credentials {
+            FetchCredentials::Omit => RequestCredentials::Omit,
+            FetchCredentials::Include => RequestCredentials::Include,
+            FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+        },
     };
 
     let response = loop {
@@ -6647,59 +6675,40 @@ async fn stealth_fetch_all(
 
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        let credentials_allowed = credentials.allows(&page_origin, &current_url);
+        // The jar rides the request on the credentials its head is signed
+        // with: a request that says `sec-fetch-storage-access: active`
+        // carries its cookie, as the measured cross-site heads do.
+        let credentials_allowed = match wire_credentials {
+            RequestCredentials::Omit => false,
+            RequestCredentials::Include => true,
+            RequestCredentials::SameOrigin => !current_is_cross_origin,
+        };
+        // The site of the top-level page decides with the realm's: a frame
+        // third-party to its page gets none of its Lax cookies.
         let cookie_context = credentials_allowed.then(|| {
-            if cookie_initiator
-                .as_ref()
-                .is_some_and(|source| same_site(source, &parsed_current))
-            {
-                SameSiteContext::SameSite
-            } else {
-                SameSiteContext::CrossSite
-            }
+            obscura_net::cookies::same_site_context_under(
+                cookie_initiator.as_ref(),
+                top_document.as_ref(),
+                &parsed_current,
+            )
         });
         // The profile computes origin, referer and the sec-fetch-* values
         // itself, so the profiled hop passes the caller's headers as they
-        // are; a hop without facts keeps the synthesized origin and the
-        // lowercased names.
-        let (facts, req_headers): (Option<ScriptFetchFacts>, HashMap<String, String>) = if on_profile {
-            let facts = ScriptFetchFacts {
-                class: WireClass::ScriptFetch,
-                mode: wire_mode,
-                credentials: wire_credentials,
-                document: document.clone(),
-                previous_url: redirected_from.last().cloned(),
-                origin_tainted,
-                cross_site_to_top_level_site: top_document
-                    .as_ref()
-                    .is_some_and(|top| !same_site(top, &parsed_current)),
-            };
-            (Some(facts), current_headers.clone())
-        } else {
-            let mut req_headers: HashMap<String, String> = HashMap::new();
-            if sends_origin_header(&current_method, current_is_cross_origin) {
-                req_headers.insert("origin".to_string(), page_origin.clone());
-            }
-            for (k, v) in &current_headers {
-                req_headers.insert(k.to_lowercase(), v.clone());
-            }
-            // A script destination is fetched with the headers a browser sends for
-            // a script subresource (issue #40); other destinations are untouched.
-            if resource_type == ResourceType::Script {
-                if let Some(document) = script_document.as_ref() {
-                    for (name, value) in
-                        script_subresource_headers(document, &parsed_current, script_redirect_site)
-                    {
-                        let key = name.to_ascii_lowercase();
-                        if !req_headers.contains_key(&key) {
-                            req_headers.insert(key, value);
-                        }
-                    }
-                }
-            }
-
-            (None, req_headers)
+        // are.
+        let facts = WireFacts {
+            class: wire_class,
+            mode: wire_mode,
+            credentials: wire_credentials,
+            document: document.clone(),
+            top_level_document: top_document.clone(),
+            previous_url: redirected_from.last().cloned(),
+            origin_tainted,
+            // A frame load or a frame subresource never comes from the
+            // browser itself; the top-level navigations do not pass through
+            // this route.
+            browser_started: false,
         };
+        let req_headers = current_headers.clone();
         let r = stealth
             .send_single_headers_with_context(
                 &current_method,
@@ -6709,7 +6718,7 @@ async fn stealth_fetch_all(
                 cookie_context,
                 credentials_allowed,
                 fetch_max_body_bytes().min(64 * 1024 * 1024),
-                facts.as_ref(),
+                Some(&facts),
             )
             .await
             .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
@@ -6811,9 +6820,6 @@ async fn stealth_fetch_all(
         }
         if let Some(body) = overrides.body {
             current_body = body;
-        }
-        if let Some(document) = script_document.as_ref() {
-            script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
         }
         // Fetch's origin-taint rule: a response whose origin differs from the
         // document's origin redirected to a URL of another origin. A tainted

@@ -82,6 +82,22 @@ pub struct WireRequest<'a> {
     /// The Origin rule needs it: a method that is neither GET nor HEAD
     /// carries Origin whatever its site.
     pub method: &'a str,
+    /// Whether the browser itself started this navigation (a command-line
+    /// URL, CDP `Page.navigate`, `Target.createTarget`). Only navigations
+    /// the browser started carry `sec-fetch-user: ?1`; a navigation the
+    /// page's script started without a user gesture (location.href,
+    /// form.submit(), window.open, meta refresh) carries none (measured on
+    /// Chromium 159, HTTP/1.1: an iframe whose script sets location.href
+    /// sends the navigation set without Sec-Fetch-User). Not a navigation
+    /// fact for any other class: the slot only exists in the top-level
+    /// navigation tables.
+    pub browser_started: bool,
+    /// Whether the request carries a body on the wire, which decides the
+    /// `content-length` slot. Chromium 159 puts it third on HTTP/1.1,
+    /// right after `Connection` (measured: fetch POST, XHR POST and a form
+    /// POST navigation), and first on HTTP/2, right after the
+    /// pseudo-headers (measured: a fetch POST).
+    pub has_body: bool,
     /// The URL of the response being redirected; `None` on a first hop.
     /// A redirected hop's `sec-fetch-site` is the stricter of
     /// `document -> url` and `previous_url -> url`, with same-origin <
@@ -169,6 +185,7 @@ pub fn wire_profile<'a>(request: &WireRequest<'a>) -> WireProfile<'a> {
         request.class,
         request.mode,
         site,
+        request.url,
         request.document,
         request.method,
         request.origin_tainted,
@@ -185,38 +202,19 @@ pub fn wire_profile<'a>(request: &WireRequest<'a>) -> WireProfile<'a> {
     // The mobile hint follows the emulated platform by the rule upstream's
     // own client hints use: an Android phone layout sends `?1`.
     let sec_ch_ua_mobile = if platform.is_phone(request.user_agent) { "?1" } else { "?0" };
-    // Host and connection belong to the profile on HTTP/1.1; a caller header
-    // of the same name is ignored so a sender cannot lose the order or the
-    // value.
-    let caller: Vec<&'a str> = request
-        .caller_headers
-        .iter()
-        .copied()
-        .filter(|name| {
-            !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("connection")
-        })
-        .collect();
-
+    let facts = SlotFacts {
+        caller: request.caller_headers,
+        origin_present: origin.is_some(),
+        referer_present: referer.is_some(),
+        storage_access,
+        has_cookie: request.has_cookie,
+        has_body: request.has_body,
+        browser_started: request.browser_started,
+    };
     let h2_slots = h2_table(request.class);
     let h1_slots = h1_table(request.class);
-    let mut order = resolve_slots(
-        h2_slots,
-        View::Http2,
-        &caller,
-        origin.is_some(),
-        referer.is_some(),
-        storage_access,
-        request.has_cookie,
-    );
-    let mut order_h1 = resolve_slots(
-        h1_slots,
-        View::Http1,
-        &caller,
-        origin.is_some(),
-        referer.is_some(),
-        storage_access,
-        request.has_cookie,
-    );
+    let mut order = resolve_slots(h2_slots, View::Http2, &facts);
+    let mut order_h1 = resolve_slots(h1_slots, View::Http1, &facts);
     if request.class == WireClass::WebSocketHandshake && request.has_cookie {
         // Measured position, see HANDSHAKE_COOKIE_AFTER.
         for (list, cookie) in [
@@ -240,9 +238,10 @@ pub fn wire_profile<'a>(request: &WireRequest<'a>) -> WireProfile<'a> {
             Origin if origin.is_some() => "origin",
             Referer if referer.is_some() => "referer",
             StorageAccess if storage_access => "sec-fetch-storage-access",
+            User if request.browser_started => "sec-fetch-user",
             _ => continue,
         };
-        if caller_supplied(&caller, name) {
+        if caller_supplied(request.caller_headers, name) && !owned_outright(name) {
             // The caller's value replaces the profile's at the same slot.
             continue;
         }
@@ -279,6 +278,20 @@ enum Slot {
     H(&'static str),
     /// Present when the caller supplies it; the value is the caller's.
     Caller(&'static str),
+    /// `content-length`, present when the request carries a body. The
+    /// profile owns the slot only: the value is the one the HTTP stack
+    /// writes for the body, so it is read from the request's header map at
+    /// write time and never enters `values`.
+    ContentLength,
+    /// `content-type`, present when the caller supplies it: the
+    /// `text/plain;charset=UTF-8` the Fetch algorithm gives a string body,
+    /// the enctype of a form POST navigation. Chromium gives it a slot of its
+    /// own, it does not ride the caller anchor (measured on Chromium 159:
+    /// a fetch POST on HTTP/1.1 and HTTP/2, a form POST navigation on
+    /// HTTP/1.1).
+    ContentType,
+    /// `sec-fetch-user: ?1`, only on a navigation the browser started.
+    User,
     /// Where the caller's own headers (x-requested-with and friends) go.
     ///
     /// NOTE: Chromium's slot for a caller-supplied header depends on the
@@ -308,18 +321,25 @@ enum Slot {
 // accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest
 // accept-encoding accept-language priority (u=0, i). The measured navigation
 // had no referrer and no cookie; the referer and cookie slots sit where the
-// iframe row and the rest of the table place them.
+// iframe row and the rest of the table place it. sec-fetch-user belongs to
+// the class only for a navigation the browser started (the User slot).
+// The measured navigation carried no body; the content-length slot sits
+// where the POST measurement places it (after host connection on HTTP/1.1;
+// first on HTTP/2).
 const TOP_LEVEL_NAVIGATION_H2: &[Slot] = &[
+    ContentLength,
     H("sec-ch-ua"),
     H("sec-ch-ua-mobile"),
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("upgrade-insecure-requests"),
+    ContentType,
     H("user-agent"),
+    Origin,
     H("accept"),
     H("sec-fetch-site"),
     H("sec-fetch-mode"),
-    H("sec-fetch-user"),
+    User,
     H("sec-fetch-dest"),
     Referer,
     H("accept-encoding"),
@@ -329,20 +349,28 @@ const TOP_LEVEL_NAVIGATION_H2: &[Slot] = &[
 ];
 
 // The caller-header anchor of the navigation rows is unmeasured; it sits
-// after the client hints like everywhere else.
+// after the client hints like everywhere else. The origin slot is measured
+// on a POST navigation (a form submitted by a frame's script, Chromium 159,
+// HTTP/1.1): between user-agent and accept, not after accept as on a fetch.
+// That head also carried cache-control: no-cache right after content-length
+// and content-type after upgrade-insecure-requests (the ContentType slot);
+// the cache-control of a form POST is not modelled here.
 const TOP_LEVEL_NAVIGATION_H1: &[Slot] = &[
     H("host"),
     H("connection"),
+    ContentLength,
     H("sec-ch-ua"),
     H("sec-ch-ua-mobile"),
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("upgrade-insecure-requests"),
+    ContentType,
     H("user-agent"),
+    Origin,
     H("accept"),
     H("sec-fetch-site"),
     H("sec-fetch-mode"),
-    H("sec-fetch-user"),
+    User,
     H("sec-fetch-dest"),
     Referer,
     H("accept-encoding"),
@@ -353,14 +381,18 @@ const TOP_LEVEL_NAVIGATION_H1: &[Slot] = &[
 // Measured iframe navigation (priority u=0, i), cookie last. An iframe
 // navigation to a URL cross-site to the top-level site also carries
 // sec-fetch-storage-access: active after sec-fetch-dest, like a credentialed
-// fetch.
+// fetch. Never sec-fetch-user: the frame load is the page's work, not a
+// browser-started navigation.
 const IFRAME_NAVIGATION_H2: &[Slot] = &[
+    ContentLength,
     H("sec-ch-ua"),
     H("sec-ch-ua-mobile"),
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("upgrade-insecure-requests"),
+    ContentType,
     H("user-agent"),
+    Origin,
     H("accept"),
     H("sec-fetch-site"),
     H("sec-fetch-mode"),
@@ -376,12 +408,15 @@ const IFRAME_NAVIGATION_H2: &[Slot] = &[
 const IFRAME_NAVIGATION_H1: &[Slot] = &[
     H("host"),
     H("connection"),
+    ContentLength,
     H("sec-ch-ua"),
     H("sec-ch-ua-mobile"),
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("upgrade-insecure-requests"),
+    ContentType,
     H("user-agent"),
+    Origin,
     H("accept"),
     H("sec-fetch-site"),
     H("sec-fetch-mode"),
@@ -401,10 +436,12 @@ const IFRAME_NAVIGATION_H1: &[Slot] = &[
 // 17 h2 capture: sec-ch-ua-platform x-requested-with user-agent sec-ch-ua
 // sec-ch-ua-mobile accept origin sec-fetch-site ...).
 const FETCH_ORDER_H2: &[Slot] = &[
+    ContentLength,
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("user-agent"),
     H("sec-ch-ua"),
+    ContentType,
     H("sec-ch-ua-mobile"),
     H("accept"),
     Origin,
@@ -422,10 +459,12 @@ const FETCH_ORDER_H2: &[Slot] = &[
 const FETCH_ORDER_H1: &[Slot] = &[
     H("host"),
     H("connection"),
+    ContentLength,
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("user-agent"),
     H("sec-ch-ua"),
+    ContentType,
     H("sec-ch-ua-mobile"),
     H("accept"),
     Origin,
@@ -441,13 +480,16 @@ const FETCH_ORDER_H1: &[Slot] = &[
 
 // Fonts are CORS mode and carry origin first, right after :path on HTTP/2
 // (after host connection on HTTP/1.1), before the client hints, even when
-// same-origin (priority u=0).
+// same-origin (priority u=0). A font POST is unmeasured; the content-length
+// slot keeps the measured position of the other classes, behind origin.
 const FONT_H2: &[Slot] = &[
+    ContentLength,
     Origin,
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("user-agent"),
     H("sec-ch-ua"),
+    ContentType,
     H("sec-ch-ua-mobile"),
     H("accept"),
     H("sec-fetch-site"),
@@ -464,11 +506,13 @@ const FONT_H2: &[Slot] = &[
 const FONT_H1: &[Slot] = &[
     H("host"),
     H("connection"),
+    ContentLength,
     Origin,
     H("sec-ch-ua-platform"),
     CallerAnchor,
     H("user-agent"),
     H("sec-ch-ua"),
+    ContentType,
     H("sec-ch-ua-mobile"),
     H("accept"),
     H("sec-fetch-site"),
@@ -484,6 +528,7 @@ const FONT_H1: &[Slot] = &[
 // Measured preflight OPTIONS (priority u=1, i): no client hints, no cookie;
 // sec-fetch-mode comes before sec-fetch-site here.
 const PREFLIGHT_H2: &[Slot] = &[
+    ContentLength,
     H("accept"),
     Caller("access-control-request-method"),
     Caller("access-control-request-headers"),
@@ -502,6 +547,7 @@ const PREFLIGHT_H2: &[Slot] = &[
 const PREFLIGHT_H1: &[Slot] = &[
     H("host"),
     H("connection"),
+    ContentLength,
     H("accept"),
     Caller("access-control-request-method"),
     Caller("access-control-request-headers"),
@@ -518,7 +564,8 @@ const PREFLIGHT_H1: &[Slot] = &[
 
 // Measured WebSocket handshake: an HTTP/1.1 Upgrade even on a site that
 // speaks HTTP/2, so there is no h2 table. No client hints, no sec-fetch-*,
-// no accept, no referer, no priority. This fork does not offer
+// no accept, no referer, no priority, and no content-length slot: an Upgrade
+// request carries no body. This fork does not offer
 // sec-websocket-extensions (the WebSocket library cannot do the extension),
 // so the profile does not list it. The names' letter case is measured too
 // (Chromium 159, loopback, 2026-12-18): Host, Connection, Pragma,
@@ -577,19 +624,23 @@ enum View {
     Http1,
 }
 
-/// Resolve one protocol view of a class table: the conditional slots against
-/// the request facts, the caller headers at their slots. `View::Http2` gives
-/// the lowercase names, `View::Http1` the measured letter case with caller
-/// names kept as written.
-fn resolve_slots<'a>(
-    slots: &[Slot],
-    view: View,
-    caller: &[&'a str],
+/// What the conditional slots of a class table are resolved against.
+struct SlotFacts<'a> {
+    caller: &'a [&'a str],
     origin_present: bool,
     referer_present: bool,
     storage_access: bool,
     has_cookie: bool,
-) -> Vec<Cow<'a, str>> {
+    has_body: bool,
+    browser_started: bool,
+}
+
+/// Resolve one protocol view of a class table: the conditional slots against
+/// the request facts, the caller headers at their slots. `View::Http2` gives
+/// the lowercase names, `View::Http1` the measured letter case with caller
+/// names kept as written.
+fn resolve_slots<'a>(slots: &[Slot], view: View, facts: &SlotFacts<'a>) -> Vec<Cow<'a, str>> {
+    let caller = facts.caller;
     let mut order = Vec::with_capacity(slots.len() + caller.len());
     for slot in slots {
         match *slot {
@@ -597,6 +648,21 @@ fn resolve_slots<'a>(
             Caller(name) => {
                 if caller_supplied(caller, name) {
                     order.push(cased(name, view));
+                }
+            }
+            ContentLength => {
+                if facts.has_body {
+                    order.push(cased("content-length", view));
+                }
+            }
+            User => {
+                if facts.browser_started {
+                    order.push(cased("sec-fetch-user", view));
+                }
+            }
+            ContentType => {
+                if caller_supplied(caller, "content-type") {
+                    order.push(cased("content-type", view));
                 }
             }
             CallerAnchor => order.extend(
@@ -607,22 +673,22 @@ fn resolve_slots<'a>(
                     .map(|name| caller_name(name, view)),
             ),
             Origin => {
-                if origin_present && !caller_supplied(caller, "origin") {
+                if caller_supplied(caller, "origin") || facts.origin_present {
                     order.push(cased("origin", view));
                 }
             }
             Referer => {
-                if referer_present && !caller_supplied(caller, "referer") {
+                if caller_supplied(caller, "referer") || facts.referer_present {
                     order.push(cased("referer", view));
                 }
             }
             StorageAccess => {
-                if storage_access {
+                if facts.storage_access {
                     order.push(cased("sec-fetch-storage-access", view));
                 }
             }
             Cookie => {
-                if has_cookie {
+                if facts.has_cookie {
                     order.push(cased("cookie", view));
                 }
             }
@@ -656,6 +722,8 @@ pub fn h1_header_name(name: &str) -> Cow<'_, str> {
         "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform" => Cow::Borrowed(name),
         "host" => Cow::Borrowed("Host"),
         "connection" => Cow::Borrowed("Connection"),
+        "content-length" => Cow::Borrowed("Content-Length"),
+        "content-type" => Cow::Borrowed("Content-Type"),
         "upgrade-insecure-requests" => Cow::Borrowed("Upgrade-Insecure-Requests"),
         "user-agent" => Cow::Borrowed("User-Agent"),
         "accept" => Cow::Borrowed("Accept"),
@@ -751,15 +819,18 @@ fn referer_header(request: &WireRequest<'_>) -> Option<String> {
 
 /// `origin`: on CORS-mode requests whose method is neither GET nor HEAD,
 /// which are not same-origin, or which a cross-origin redirect has tainted
-/// (fetch/XHR and the preflight), and on fonts, which are CORS-mode by
-/// construction and carry it even when same-origin. Absent on same-origin
+/// (fetch/XHR and the preflight), on fonts, which are CORS-mode by
+/// construction and carry it even when same-origin, and on navigations,
+/// which carry it when their method is neither GET nor HEAD (a form POST
+/// navigation; a GET navigation sends none). Absent on same-origin
 /// GET/HEAD fetch/XHR and on no-cors subresources. A tainted request
-/// serializes `null`. Navigations keep the senders' existing navigation-
-/// origin path.
+/// serializes `null`, and so does a navigation from an https document to an
+/// http target (the rule the plain transport has always applied).
 fn origin_header(
     class: WireClass,
     mode: RequestMode,
     site: &str,
+    url: &Url,
     document: Option<&Url>,
     method: &str,
     tainted: bool,
@@ -769,15 +840,21 @@ fn origin_header(
         return None;
     }
     let safe_method = matches!(method, "GET" | "HEAD");
+    let navigation = matches!(
+        class,
+        WireClass::TopLevelNavigation | WireClass::IframeNavigation
+    );
     let present = match class {
         WireClass::Subresource(WireDestination::Font) => true,
         WireClass::ScriptFetch | WireClass::Preflight => {
             mode == RequestMode::Cors && (site != "same-origin" || !safe_method || tainted)
         }
+        _ if navigation => mode == RequestMode::Navigate && !safe_method,
         _ => false,
     };
     present.then(|| {
-        if tainted {
+        let downgraded = navigation && document.scheme() == "https" && url.scheme() == "http";
+        if tainted || downgraded {
             "null".to_string()
         } else {
             document.origin().ascii_serialization()
@@ -807,15 +884,18 @@ fn accept(class: WireClass) -> &'static str {
 }
 
 /// Priority header by destination, as measured: top-level navigation and
-/// iframe u=0, i; script fetch and XHR u=1, i; `<script>` and
-/// `<link rel=stylesheet>` u=2; `<img>` i; font u=0. HTTP/1.1 carries no
-/// priority header at all.
+/// iframe u=0, i; script fetch, XHR, the preflight and a `<script>` of the
+/// parser u=1 (the preflight and the fetch with i); a `<link rel=stylesheet>`
+/// of the parser u=0; `<img>` i; font u=0. HTTP/1.1 carries no priority
+/// header at all. The values of a subresource depend on how the element was
+/// inserted; the stand measures parser-written tags, script-inserted ones
+/// are not measured.
 fn priority(class: WireClass) -> Option<&'static str> {
     match class {
         WireClass::TopLevelNavigation | WireClass::IframeNavigation => Some("u=0, i"),
         WireClass::ScriptFetch | WireClass::Preflight => Some("u=1, i"),
-        WireClass::Subresource(WireDestination::Script)
-        | WireClass::Subresource(WireDestination::Style) => Some("u=2"),
+        WireClass::Subresource(WireDestination::Script) => Some("u=1"),
+        WireClass::Subresource(WireDestination::Style) => Some("u=0"),
         WireClass::Subresource(WireDestination::Image) => Some("i"),
         WireClass::Subresource(WireDestination::Font) => Some("u=0"),
         WireClass::WebSocketHandshake => None,
@@ -891,23 +971,36 @@ fn caller_supplied(caller: &[&str], name: &str) -> bool {
         .any(|supplied| supplied.eq_ignore_ascii_case(name))
 }
 
-/// Headers the profile places by rule (the jar cookie and the conditional
-/// origin, referer and storage-access slots). They never route through the
-/// caller anchor, so a caller header cannot duplicate them.
+/// Headers the profile places by rule (the jar cookie, the body's
+/// content-length and the conditional origin, referer and storage-access
+/// slots). They never route through the caller anchor, so a caller header
+/// cannot duplicate them.
 fn is_rule_slot(name: &str) -> bool {
-    ["cookie", "origin", "referer", "sec-fetch-storage-access"]
-        .iter()
-        .any(|slot| slot.eq_ignore_ascii_case(name))
+    [
+        "cookie",
+        "content-length",
+        "origin",
+        "referer",
+        "sec-fetch-storage-access",
+    ]
+    .iter()
+    .any(|slot| slot.eq_ignore_ascii_case(name))
+}
+
+/// Headers the profile owns outright: a caller header of such a name is
+/// ignored, it neither rides the caller anchor nor replaces the value.
+fn owned_outright(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("connection")
 }
 
 fn is_table_name(slots: &[Slot], name: &str) -> bool {
     slots.iter().any(|slot| match slot {
         H(owned) | Caller(owned) => owned.eq_ignore_ascii_case(name),
+        ContentType => name.eq_ignore_ascii_case("content-type"),
         _ => false,
     })
 }
 
-/// The lowercase form of a name, borrowed when it is already lowercase.
 fn lowered<'a>(name: &'a str) -> Cow<'a, str> {
     if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(name.to_ascii_lowercase())
@@ -938,7 +1031,17 @@ fn owned_value(
         "accept-encoding" => Some("gzip, deflate, br, zstd".to_string()),
         "accept-language" => Some(request.accept_language.to_string()),
         "sec-fetch-site" => Some(site.to_string()),
-        "sec-fetch-mode" => Some(request.mode.header_value().to_string()),
+        // Both navigation classes send navigate on the wire whatever the
+        // Fetch-mode string the caller started from: a frame load routed
+        // through op_fetch_url carries 'no-cors', and the golden rows of
+        // navigate-top and navigate-iframe carry Sec-Fetch-Mode: navigate.
+        "sec-fetch-mode" => Some(
+            match request.class {
+                WireClass::TopLevelNavigation | WireClass::IframeNavigation => "navigate",
+                _ => request.mode.header_value(),
+            }
+            .to_string(),
+        ),
         "sec-fetch-dest" => Some(destination(request.class).to_string()),
         "sec-fetch-user" => Some("?1".to_string()),
         "upgrade-insecure-requests" => Some("1".to_string()),

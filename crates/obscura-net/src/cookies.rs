@@ -987,6 +987,24 @@ pub fn same_site(source: &Url, target: &Url) -> bool {
     source_site.eq_ignore_ascii_case(target_site)
 }
 
+/// The context a request of a realm sends its jar cookies in: same-site only
+/// when the target is the site of the realm's document and of the top-level
+/// page. A frame third-party to its page makes cross-site requests even to
+/// its own site, and a browser withholds its Lax and Strict cookies there.
+pub fn same_site_context_under(
+    document: Option<&Url>,
+    top_level: Option<&Url>,
+    url: &Url,
+) -> SameSiteContext {
+    let in_page_site = top_level.is_none_or(|top| same_site(top, url));
+    let in_realm_site = document.is_some_and(|document| same_site(document, url));
+    if in_page_site && in_realm_site {
+        SameSiteContext::SameSite
+    } else {
+        SameSiteContext::CrossSite
+    }
+}
+
 // RFC 6265 5.1.4 default-path: the path a cookie is scoped to when its
 // Set-Cookie carries no Path attribute. It is the request URI's directory — the
 // path up to but not including the right-most '/' — NOT the full request path.
@@ -2431,6 +2449,36 @@ mod tests {
             jar.get_js_visible_cookies(&checkout).contains("cart=xyz"),
             "JS cookie not visible at sibling path: {}",
             jar.get_js_visible_cookies(&checkout)
+        );
+    }
+
+    #[test]
+    fn same_site_context_runs_against_the_top_level_page_too() {
+        let page = Url::parse("https://page.example/watch").unwrap();
+        let own_site = Url::parse("https://page.example/api").unwrap();
+        assert_eq!(
+            same_site_context_under(Some(&page), Some(&page), &own_site),
+            SameSiteContext::SameSite
+        );
+
+        // A frame of another site, third-party to the page: its request to
+        // its own site is same-site to the frame and cross-site to the page.
+        let frame = Url::parse("https://frame.example/embed").unwrap();
+        let frame_site = Url::parse("https://frame.example/api").unwrap();
+        assert_eq!(
+            same_site_context_under(Some(&frame), Some(&page), &frame_site),
+            SameSiteContext::CrossSite
+        );
+
+        let elsewhere = Url::parse("https://cdn.example/lib.js").unwrap();
+        assert_eq!(
+            same_site_context_under(Some(&page), Some(&page), &elsewhere),
+            SameSiteContext::CrossSite
+        );
+        // Without a top-level document the realm alone decides.
+        assert_eq!(
+            same_site_context_under(Some(&frame), None, &frame_site),
+            SameSiteContext::SameSite
         );
     }
 }

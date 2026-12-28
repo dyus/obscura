@@ -1675,6 +1675,12 @@ impl Page {
             });
         }
 
+        // The front entry stays front until its url list is exhausted, so the
+        // owning frame document is parsed once for the whole drain.
+        let frame_document = match self.pending_frame_work.front() {
+            Some(PendingFrameWork::Attached { frame_url, .. }) => Url::parse(frame_url).ok(),
+            _ => None,
+        };
         while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
             let PendingFrameWork::Attached {
                 frame_id,
@@ -1690,7 +1696,8 @@ impl Page {
             let source = if self.should_block_url(&url) {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
+                let owner = frame_document.as_ref().unwrap_or(&parsed);
+                match self.fetch_frame_script(&parsed, owner).await {
                     Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
                     Err(error) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
@@ -2308,7 +2315,8 @@ impl Page {
             url: url.to_string(), method: "GET".into(), headers: headers.clone(),
             resource_type: "Script".into(), resolver })
             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
-        let request = ResourceRequest::subresource(ResourceType::Script, initiator);
+        let request = ResourceRequest::subresource(ResourceType::Script, initiator)
+            .from_top_level_document(self.url.clone());
         match resolution.await {
             Ok(InterceptResolution::Fulfill { status, headers: supplied, body, body_base64 }) => {
                 let bytes = if body_base64.is_empty() { body.into_bytes() } else {
@@ -2390,6 +2398,25 @@ impl Page {
         }
         self.http_client
             .fetch_with_callbacks(url, Some(&self.callbacks))
+            .await
+    }
+
+    /// The external script of a frame document. The frame document owns it
+    /// (its URL signs the request); the page's own document is the top-level
+    /// site for sec-fetch-storage-access.
+    async fn fetch_frame_script(
+        &self, url: &Url, frame_document: &Url,
+    ) -> Result<Response, ObscuraNetError> {
+        let request = ResourceRequest::subresource(ResourceType::Script, frame_document)
+            .from_top_level_document(self.url.clone());
+        #[cfg(feature = "stealth")]
+        if let Some(client) = &self.stealth_client {
+            return client
+                .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
+                .await;
+        }
+        self.http_client
+            .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
             .await
     }
     fn init_js(&mut self) {
@@ -2682,6 +2709,8 @@ impl Page {
                     let stealth_client = stealth_client.clone();
                     let callbacks = callbacks.clone();
                     let initiator = initiator.clone();
+                    // fetch_stylesheets loads only the top document's sheets, so the
+                    // initiator is also the top-level document the request falls back to.
                     async move {
                         let request =
                             ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
@@ -3089,6 +3118,8 @@ impl Page {
             return (Vec::new(), true);
         }
         let client = self.http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = self.stealth_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
@@ -3100,6 +3131,8 @@ impl Page {
             .enumerate()
             .map(|(order, (idx, nid, url))| {
                 let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
@@ -3173,11 +3206,27 @@ impl Page {
                             },
                         ));
                     }
+                    // The parser's classic script rides the page's transport
+                    // (the stealth client when the page has one): a script
+                    // subresource of a stealth page never leaves through the
+                    // plain client. The parser initiates from the page URL, so
+                    // the initiator is also the top-level document here.
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
+                    #[cfg(feature = "stealth")]
+                    let fetched = if let Some(stealth_client) = stealth_client {
+                        stealth_client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    } else {
+                        client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    };
+                    #[cfg(not(feature = "stealth"))]
+                    let fetched = client
                         .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
-                    {
+                        .await;
+                    match fetched {
                         Ok(resp) => Some((
                             idx,
                             nid,
@@ -4595,11 +4644,10 @@ impl Page {
                     robots_url.set_path("/robots.txt");
                     robots_url.set_query(None);
                     robots_url.set_fragment(None);
-                    let body = match self
-                        .http_client
-                        .fetch_with_callbacks(&robots_url, Some(&self.callbacks))
-                        .await
-                    {
+                    // The robots check is the page's own load: through the
+                    // page's client, so a stealth page does not send it over
+                    // the plain transport.
+                    let body = match self.do_fetch(&robots_url).await {
                         Ok(resp) if resp.status == 200 => {
                             String::from_utf8_lossy(&resp.body).into_owned()
                         }
@@ -7586,7 +7634,10 @@ mod tests {
             assert!(headers.contains("sec-fetch-site: same-origin\r\n"));
             assert!(headers.contains(&format!("origin: {origin}\r\n")));
             assert!(headers.contains(&format!("referer: {origin}/source?keep=1\r\n")));
-            assert!(headers.contains("cookie: confirm=fixture\r\n"));
+            // The profiled head puts Cookie last on HTTP/1.1 (the measured
+            // navigation rows), so its line break is the one the body
+            // separator consumes and the needle carries no line break.
+            assert!(headers.contains("cookie: confirm=fixture"));
             assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
             assert!(headers.contains(if stealth { "x-native-client: stealth\r\n" } else { "x-native-client: ordinary\r\n" }));
             assert_eq!(body, if empty { "" } else { "confirm=token%2Bvalue&same=first&same=second" });
