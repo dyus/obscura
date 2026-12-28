@@ -65,6 +65,7 @@ jobs:
           tool: nextest
           fallback: none
 
+      # In release, like every suite of upstream's CI and of FORK.md's gates.
       - name: Test the fork's suites with stealth and render
         run: |
           # The private-network opt-in stays unset: upstream's tests of the
@@ -74,13 +75,13 @@ jobs:
           # rustc 1.100.1: its error text for an oversized streamed body does
           # not mention the cap. The filter excludes only that test; fixing it
           # is not part of the series.
-          cargo nextest run --locked --no-fail-fast --features stealth,render \
+          cargo nextest run --release --locked --no-fail-fast --features stealth,render \
             -p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser \
             -E 'not test(=obscura_js::ops::tests::read_body_capped_rejects_oversized_streamed_body)'
 
       - name: Test the fork's suites without features
         run: |
-          cargo nextest run --locked --no-fail-fast \
+          cargo nextest run --release --locked --no-fail-fast \
             -p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser \
             -E 'not test(=obscura_js::ops::tests::read_body_capped_rejects_oversized_streamed_body)'
           # The binary without the features builds too: FORK.md's gate

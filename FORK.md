@@ -154,9 +154,10 @@ The binary that goes through the stand is built the way a release is (below).
 - `.github/workflows/fork.yml` (`name: Fork`) runs on every push of
   `recu/main` and of tags `fork/*`. Job `audit` runs `cargo deny check`
   with the arguments of upstream's release workflow. Job `test` runs the
-  suites of the series, `-p obscura-net -p obscura-js -p obscura-cdp
-  -p obscura-browser`, with `stealth,render` and without features, the
-  private-network switch left unset. Job `build` fetches the public upstream
+  suites of the series in release, like upstream's CI runs its own,
+  `-p obscura-net -p obscura-js -p obscura-cdp -p obscura-browser`, with
+  `stealth,render` and without features, the private-network switch left
+  unset. Job `build` fetches the public upstream
   `main` for the merge-base, computes the version, checks `--expect-tag` on a
   tag push, builds, smokes `obscura --version` and the V8 snapshot
   (`obscura fetch "data:text/html,<title>ok</title>" --eval "1+1"`, so a
